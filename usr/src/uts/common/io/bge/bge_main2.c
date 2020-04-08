@@ -841,6 +841,14 @@ reprogram:
 			}
 			bgep->bge_dma_error = B_TRUE;
 			bgep->manual_reset = B_TRUE;
+#ifdef BGE_IPMI_ASF
+			/*
+			 * Do a real stop otherwise the changed MTU
+			 * will not get loaded.
+			 */
+			if (bgep->asf_enabled)
+				bgep->asf_pseudostop = B_FALSE;
+#endif
 			bge_chip_stop(bgep, B_TRUE);
 			bge_wake_factotum(bgep);
 			err = 0;
