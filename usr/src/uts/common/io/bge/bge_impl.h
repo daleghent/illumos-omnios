@@ -914,6 +914,9 @@ typedef struct bge {
 	boolean_t		promisc;
 	boolean_t		manual_reset;
 	boolean_t		bootcode_wait;	/* resumed: power was off */
+	uint32_t		led_ctrl;	/* LED control at chip start */
+	mac_led_mode_t		led_mode;	/* MAC_CAPAB_LED mode	*/
+	boolean_t		led_ident_on;	/* IDENT blink phase	*/
 
 	/*
 	 * Miscellaneous operating variables (not synchronised)
@@ -1228,6 +1231,7 @@ void bge_chip_blank(void *arg, time_t ticks, uint_t count, int flag);
 extern mblk_t *bge_poll_ring(void *, int);
 uint_t bge_chip_factotum(caddr_t arg);
 void bge_chip_cyclic(void *arg);
+void bge_chip_led_update(bge_t *bgep);
 enum ioc_reply bge_chip_ioctl(bge_t *bgep, queue_t *wq, mblk_t *mp,
 	struct iocblk *iocp);
 uint_t bge_intr(caddr_t arg1, caddr_t arg2);

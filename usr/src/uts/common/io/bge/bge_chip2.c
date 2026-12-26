@@ -777,6 +777,67 @@ bge_mbx_get(bge_t *bgep, bge_regno_t regno)
 }
 
 
+/*
+ * The link (speed) and traffic LED overrides, the LED bits under them, and
+ * the LEDs that MAC_LED_ON lights.  ON lights only the 1000 Mb/s link LED:
+ * on a 5720 board, also setting the 100 or 10 Mb/s bit turns the link LED
+ * off.
+ */
+#define	BGE_LED_OVERRIDES	(LED_CONTROL_OVERRIDE_LINK | \
+				LED_CONTROL_OVERRIDE_TRAFFIC)
+#define	BGE_LED_BITS		(LED_CONTROL_1000MBPS_LED | \
+				LED_CONTROL_100MBPS_LED | \
+				LED_CONTROL_10MBPS_LED | \
+				LED_CONTROL_TRAFFIC_LED | \
+				LED_CONTROL_BLINK_TRAFFIC)
+#define	BGE_LED_ON		(LED_CONTROL_1000MBPS_LED | \
+				LED_CONTROL_TRAFFIC_LED)
+
+/*
+ * Write the LED control register for the MAC_CAPAB_LED mode.  ON and OFF
+ * switch to MAC LED mode and override the link and traffic LEDs; IDENT
+ * switches them on and off from bge_chip_cyclic().  DEFAULT writes the
+ * value kept by the last chip reset or chip start; both call this, so the
+ * mode survives a reset.
+ */
+void
+bge_chip_led_update(bge_t *bgep)
+{
+	uint32_t ledctl = bgep->led_ctrl;
+	boolean_t on;
+
+	ASSERT(mutex_owned(bgep->genlock));
+
+	switch (bgep->led_mode) {
+	case MAC_LED_ON:
+		on = B_TRUE;
+		break;
+
+	case MAC_LED_OFF:
+		on = B_FALSE;
+		break;
+
+	case MAC_LED_IDENT:
+		on = bgep->led_ident_on;
+		break;
+
+	default:
+		bge_reg_put32(bgep, ETHERNET_MAC_LED_CONTROL_REG, ledctl);
+		return;
+	}
+
+	/*
+	 * The overrides take effect only in MAC LED mode; the PHY LED modes
+	 * ignore them.
+	 */
+	ledctl &= ~(BGE_LED_BITS | LED_CONTROL_LED_MODE_SHARED |
+	    LED_CONTROL_LED_MODE_MASK);
+	ledctl |= LED_CONTROL_LED_MODE_5700 | BGE_LED_OVERRIDES;
+	if (on)
+		ledctl |= BGE_LED_ON;
+	bge_reg_put32(bgep, ETHERNET_MAC_LED_CONTROL_REG, ledctl);
+}
+
 #if	BGE_DEBUGGING
 
 void
@@ -4316,6 +4377,15 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 		bge_ape_driver_state_change(bgep, BGE_SHUTDOWN_RESET);
 
 	/*
+	 * The reset restores the LED control register.  Keep its value for
+	 * MAC_LED_DEFAULT until bge_chip_start() sets its own, and put back
+	 * a MAC_CAPAB_LED override.
+	 */
+	bgep->led_ctrl = bge_reg_get32(bgep, ETHERNET_MAC_LED_CONTROL_REG);
+	if (bgep->led_mode != MAC_LED_DEFAULT)
+		bge_chip_led_update(bgep);
+
+	/*
 	 * Record the new state
 	 */
 	bgep->chip_resets += 1;
@@ -5031,7 +5101,8 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 			    LED_CONTROL_OVERRIDE_BLINK |
 			    LED_CONTROL_BLINK_PERIOD_MASK;
 	}
-	bge_reg_put32(bgep, ETHERNET_MAC_LED_CONTROL_REG, ledctl);
+	bgep->led_ctrl = ledctl;
+	bge_chip_led_update(bgep);
 
 	/*
 	 * Step 94: activate link
@@ -5766,6 +5837,19 @@ bge_chip_cyclic(void *arg)
 	uint32_t regval;
 
 	bgep = arg;
+
+	/*
+	 * Blink the LEDs for MAC_LED_IDENT whatever the chip state, so that
+	 * a port that is not plumbed can be found too.
+	 */
+	if (bgep->led_mode == MAC_LED_IDENT) {
+		mutex_enter(bgep->genlock);
+		if (bgep->led_mode == MAC_LED_IDENT) {
+			bgep->led_ident_on = !bgep->led_ident_on;
+			bge_chip_led_update(bgep);
+		}
+		mutex_exit(bgep->genlock);
+	}
 
 	switch (bgep->bge_chip_state) {
 	default:

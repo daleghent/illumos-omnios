@@ -1742,6 +1742,43 @@ bge_fill_group(void *arg, mac_ring_type_t rtype, const int rg_index,
 }
 
 
+/*
+ * MAC_CAPAB_LED entry point.  mac(9E) holds the perimeter, and hands down
+ * one mode at a time.
+ */
+static int
+bge_led_set(void *arg, mac_led_mode_t mode, uint_t flags)
+{
+	bge_t *bgep = arg;
+
+	if (flags != 0)
+		return (EINVAL);
+
+	switch (mode) {
+	case MAC_LED_DEFAULT:
+	case MAC_LED_ON:
+	case MAC_LED_OFF:
+	case MAC_LED_IDENT:
+		break;
+
+	default:
+		return (ENOTSUP);
+	}
+
+	mutex_enter(bgep->genlock);
+	bgep->led_mode = mode;
+	bgep->led_ident_on = B_TRUE;
+	bge_chip_led_update(bgep);
+	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK) {
+		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
+		mutex_exit(bgep->genlock);
+		return (EIO);
+	}
+	mutex_exit(bgep->genlock);
+
+	return (0);
+}
+
 /*ARGSUSED*/
 static boolean_t
 bge_m_getcapab(void *arg, mac_capab_t cap, void *cap_data)
@@ -1771,6 +1808,24 @@ bge_m_getcapab(void *arg, mac_capab_t cap, void *cap_data)
 		cap_rings->mr_rget = bge_fill_ring;
 		cap_rings->mr_gget = bge_fill_group;
 		break;
+
+	case MAC_CAPAB_LED: {
+		mac_capab_led_t *cap_led = cap_data;
+
+		/*
+		 * The MAC LED control register overrides the LEDs, PHY LED
+		 * modes included.  Offered on the 5717 and 5725 families.
+		 */
+		if (!DEVICE_5717_SERIES_CHIPSETS(bgep) &&
+		    !DEVICE_5725_SERIES_CHIPSETS(bgep))
+			return (B_FALSE);
+
+		cap_led->mcl_flags = 0;
+		cap_led->mcl_modes = MAC_LED_DEFAULT | MAC_LED_ON |
+		    MAC_LED_OFF | MAC_LED_IDENT;
+		cap_led->mcl_set = bge_led_set;
+		break;
+	}
 
 	default:
 		return (B_FALSE);
@@ -3616,6 +3671,7 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 	bgep->param_drain_max = 64;
 	bgep->param_msi_cnt = 0;
 	bgep->param_loop_mode = 0;
+	bgep->led_mode = MAC_LED_DEFAULT;
 
 	/*
 	 * Initialize more fields in BGE private data
