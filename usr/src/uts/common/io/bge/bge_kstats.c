@@ -940,6 +940,81 @@ bge_fini_kstats(bge_t *bgep)
 			kstat_delete(bgep->bge_kstats[i]);
 }
 
+/*
+ * Report what the port can do and what it is set to advertise.  This is
+ * known from attach on, so it does not depend on the state of the chip.
+ * Returns B_FALSE if <stat> is some other statistic.
+ */
+static boolean_t
+bge_m_stat_cap(bge_t *bgep, uint_t stat, uint64_t *val)
+{
+	ASSERT(mutex_owned(bgep->genlock));
+
+	switch (stat) {
+	case ETHER_STAT_CAP_1000FDX:
+	case ETHER_STAT_CAP_1000HDX:
+		*val = !BGE_FAST_ONLY(bgep);
+		break;
+
+	case ETHER_STAT_CAP_100FDX:
+	case ETHER_STAT_CAP_100HDX:
+	case ETHER_STAT_CAP_10FDX:
+	case ETHER_STAT_CAP_10HDX:
+		*val = (bgep->chipid.flags & CHIP_FLAG_SERDES) == 0;
+		break;
+
+	case ETHER_STAT_CAP_ASMPAUSE:
+	case ETHER_STAT_CAP_PAUSE:
+	case ETHER_STAT_CAP_AUTONEG:
+#if (MAC_VERSION > 1)
+	case ETHER_STAT_CAP_REMFAULT:
+#endif
+		*val = 1;
+		break;
+
+	case ETHER_STAT_ADV_CAP_1000FDX:
+		*val = bgep->param_adv_1000fdx;
+		break;
+
+	case ETHER_STAT_ADV_CAP_1000HDX:
+		*val = bgep->param_adv_1000hdx;
+		break;
+
+	case ETHER_STAT_ADV_CAP_100FDX:
+		*val = bgep->param_adv_100fdx;
+		break;
+
+	case ETHER_STAT_ADV_CAP_100HDX:
+		*val = bgep->param_adv_100hdx;
+		break;
+
+	case ETHER_STAT_ADV_CAP_10FDX:
+		*val = bgep->param_adv_10fdx;
+		break;
+
+	case ETHER_STAT_ADV_CAP_10HDX:
+		*val = bgep->param_adv_10hdx;
+		break;
+
+	case ETHER_STAT_ADV_CAP_ASMPAUSE:
+		*val = bgep->param_adv_asym_pause;
+		break;
+
+	case ETHER_STAT_ADV_CAP_PAUSE:
+		*val = bgep->param_adv_pause;
+		break;
+
+	case ETHER_STAT_ADV_CAP_AUTONEG:
+		*val = bgep->param_adv_autoneg;
+		break;
+
+	default:
+		return (B_FALSE);
+	}
+
+	return (B_TRUE);
+}
+
 static int
 bge_m_stat_locked(bge_t *bgep, uint_t stat, uint64_t *val)
 {
@@ -947,6 +1022,8 @@ bge_m_stat_locked(bge_t *bgep, uint_t stat, uint64_t *val)
 	const bge_statistics_reg_t *pstats;
 
 	ASSERT(mutex_owned(bgep->genlock));
+	if (bge_m_stat_cap(bgep, stat, val))
+		return (0);
 	if (bgep->bge_chip_state != BGE_CHIP_RUNNING) {
 		return (EINVAL);
 	}
@@ -1174,93 +1251,6 @@ bge_m_stat_locked(bge_t *bgep, uint_t stat, uint64_t *val)
 
 	case ETHER_STAT_XCVR_INUSE:
 		*val = (uint64_t)bge_phys_media(bgep);
-		break;
-
-	case ETHER_STAT_CAP_1000FDX:
-	case ETHER_STAT_CAP_1000HDX:
-		*val = !BGE_FAST_ONLY(bgep);
-		break;
-
-	case ETHER_STAT_CAP_100FDX:
-		if (bgep->chipid.flags & CHIP_FLAG_SERDES)
-			*val = 0;
-		else
-			*val = 1;
-		break;
-
-	case ETHER_STAT_CAP_100HDX:
-		if (bgep->chipid.flags & CHIP_FLAG_SERDES)
-			*val = 0;
-		else
-			*val = 1;
-		break;
-
-	case ETHER_STAT_CAP_10FDX:
-		if (bgep->chipid.flags & CHIP_FLAG_SERDES)
-			*val = 0;
-		else
-			*val = 1;
-		break;
-
-	case ETHER_STAT_CAP_10HDX:
-		if (bgep->chipid.flags & CHIP_FLAG_SERDES)
-			*val = 0;
-		else
-			*val = 1;
-		break;
-
-	case ETHER_STAT_CAP_ASMPAUSE:
-		*val = 1;
-		break;
-
-	case ETHER_STAT_CAP_PAUSE:
-		*val = 1;
-		break;
-
-	case ETHER_STAT_CAP_AUTONEG:
-		*val = 1;
-		break;
-
-#if (MAC_VERSION > 1)
-	case ETHER_STAT_CAP_REMFAULT:
-		*val = 1;
-		break;
-#endif
-
-	case ETHER_STAT_ADV_CAP_1000FDX:
-		*val = bgep->param_adv_1000fdx;
-		break;
-
-	case ETHER_STAT_ADV_CAP_1000HDX:
-		*val = bgep->param_adv_1000hdx;
-		break;
-
-	case ETHER_STAT_ADV_CAP_100FDX:
-		*val = bgep->param_adv_100fdx;
-		break;
-
-	case ETHER_STAT_ADV_CAP_100HDX:
-		*val = bgep->param_adv_100hdx;
-		break;
-
-	case ETHER_STAT_ADV_CAP_10FDX:
-		*val = bgep->param_adv_10fdx;
-		break;
-
-	case ETHER_STAT_ADV_CAP_10HDX:
-		*val = bgep->param_adv_10hdx;
-		break;
-
-	case ETHER_STAT_ADV_CAP_ASMPAUSE:
-		*val = bgep->param_adv_asym_pause;
-		break;
-
-	case ETHER_STAT_ADV_CAP_PAUSE:
-		*val = bgep->param_adv_pause;
-		break;
-
-	case ETHER_STAT_ADV_CAP_AUTONEG:
-		*val = bgep->param_adv_autoneg;
 		break;
 
 #if (MAC_VERSION > 1)
