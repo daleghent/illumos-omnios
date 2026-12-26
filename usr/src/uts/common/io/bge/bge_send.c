@@ -27,6 +27,7 @@
 /*
  * Copyright (c) 2002, 2010, Oracle and/or its affiliates.
  * All rights reserved.
+ * Copyright 2026 RackTop Systems, Inc.
  */
 
 #include "bge_impl.h"
@@ -74,6 +75,19 @@
 #define	BGE_DBG		BGE_DBG_SEND	/* debug flag for this code	*/
 
 /*
+ * The 5719 can mishandle a send BD whose DMA read is longer than 4 KB,
+ * so on that chip a larger packet is spread over several BDs.
+ *
+ * If bge_tx_dma_max is not 0, send BDs are split at that many bytes (at
+ * least BGE_SEND_DMA_MIN) on every chip, so that the split can be tested
+ * on other hardware.  It can be set in /etc/system or at run time.
+ */
+#define	BGE_SEND_DMA_MAX_5719	4096
+#define	BGE_SEND_DMA_MIN	256
+#define	BGE_SEND_DMA_TAIL	8
+uint32_t bge_tx_dma_max = 0;
+
+/*
  * ========== Send-side recycle routines ==========
  */
 
@@ -99,6 +113,7 @@ bge_recycle_ring(bge_t *bgep, send_ring_t *srp)
 	bge_queue_t *txbuf_queue;
 	uint64_t slot;
 	uint64_t n;
+	uint64_t nbufs;
 
 	ASSERT(mutex_owned(srp->tc_lock));
 
@@ -112,11 +127,17 @@ bge_recycle_ring(bge_t *bgep, send_ring_t *srp)
 	ASSERT(srp->tx_free <= srp->desc.nslots);
 
 	buf_item_head = buf_item_tail = NULL;
-	for (n = 0, slot = srp->tc_next; slot != *srp->cons_index_p;
+	for (n = nbufs = 0, slot = srp->tc_next; slot != *srp->cons_index_p;
 	    slot = NEXT(slot, srp->desc.nslots)) {
+		n++;
+
+		/*
+		 * A packet sent with several BDs keeps its buffer on
+		 * its last BD; the other BDs have none.
+		 */
 		ssbdp = &srp->sw_sbds[slot];
-		ASSERT(ssbdp->pbuf != NULL);
-		buf_item = ssbdp->pbuf;
+		if ((buf_item = ssbdp->pbuf) == NULL)
+			continue;
 		if (buf_item_head == NULL)
 			buf_item_head = buf_item_tail = buf_item;
 		else {
@@ -124,7 +145,7 @@ bge_recycle_ring(bge_t *bgep, send_ring_t *srp)
 			buf_item_tail = buf_item;
 		}
 		ssbdp->pbuf = NULL;
-		n++;
+		nbufs++;
 	}
 	if (n == 0)
 		return (B_FALSE);
@@ -152,11 +173,13 @@ bge_recycle_ring(bge_t *bgep, send_ring_t *srp)
 	 * Return tx buffers to buffer push queue
 	 */
 	txbuf_queue = srp->txbuf_push_queue;
-	mutex_enter(txbuf_queue->lock);
-	buf_item_tail->next = txbuf_queue->head;
-	txbuf_queue->head = buf_item_head;
-	txbuf_queue->count += n;
-	mutex_exit(txbuf_queue->lock);
+	if (nbufs != 0) {
+		mutex_enter(txbuf_queue->lock);
+		buf_item_tail->next = txbuf_queue->head;
+		txbuf_queue->head = buf_item_head;
+		txbuf_queue->count += nbufs;
+		mutex_exit(txbuf_queue->lock);
+	}
 
 	/*
 	 * Check if we need exchange the tx buffer push and pop queue
@@ -353,6 +376,43 @@ bge_send_copy(bge_t *bgep, sw_txbuf_t *txbuf, mblk_t *mp)
 }
 
 /*
+ * Return the longest DMA read allowed for one send BD, or 0 for no limit
+ */
+static uint32_t
+bge_send_dma_max(bge_t *bgep)
+{
+	uint32_t dma_max = 0;
+	uint32_t force = bge_tx_dma_max;
+
+	if (bgep->chipid.device == DEVICE_ID_5719)
+		dma_max = BGE_SEND_DMA_MAX_5719;
+	if (force != 0) {
+		if (force < BGE_SEND_DMA_MIN)
+			force = BGE_SEND_DMA_MIN;
+		if (dma_max == 0 || force < dma_max)
+			dma_max = force;
+	}
+	return (dma_max);
+}
+
+/*
+ * Return the length of the next send BD for a buffer that has <len>
+ * bytes left to send, when no BD may be longer than <dma_max> (0 for no
+ * limit).  A split never leaves a last piece of BGE_SEND_DMA_TAIL bytes
+ * or less, since DMA reads that short are a known problem on some of
+ * these chips; a full-size piece is halved instead.
+ */
+static uint32_t
+bge_send_bd_len(uint32_t len, uint32_t dma_max)
+{
+	if (dma_max == 0 || len <= dma_max)
+		return (len);
+	if (len - dma_max <= BGE_SEND_DMA_TAIL)
+		return (dma_max / 2);
+	return (dma_max);
+}
+
+/*
  * Fill the Tx buffer descriptors and trigger the h/w transmission
  */
 static void
@@ -361,7 +421,14 @@ bge_send_serial(bge_t *bgep, send_ring_t *srp)
 	send_pkt_t *pktp;
 	uint64_t txfill_next;
 	uint32_t count;
+	uint32_t bdcount;
+	uint32_t nbds;
 	uint32_t tx_next;
+	uint32_t dma_max;
+	uint32_t len;
+	uint32_t bdlen;
+	uint64_t addr;
+	uint16_t flags;
 	sw_sbd_t *ssbdp;
 	bge_status_t *bsp;
 	bge_sbd_t *hw_sbd_p;
@@ -383,7 +450,9 @@ bge_send_serial(bge_t *bgep, send_ring_t *srp)
 	bsp = DMA_VPTR(bgep->status_block);
 	txfill_next = srp->txfill_next;
 	tx_next = srp->tx_next;
+	dma_max = bge_send_dma_max(bgep);
 start_tx:
+	bdcount = 0;
 	for (count = 0; count < bgep->param_drain_max; ++count) {
 		pktp = &srp->pktp[txfill_next];
 		if (!pktp->tx_ready) {
@@ -393,15 +462,27 @@ start_tx:
 		}
 
 		/*
+		 * Count the BDs this packet needs: one, unless it is
+		 * longer than <dma_max>.
+		 */
+		ASSERT(pktp->txbuf_item != NULL);
+		txbuf = pktp->txbuf_item->item;
+		nbds = 0;
+		for (len = txbuf->copy_len; len != 0; len -= bdlen) {
+			bdlen = bge_send_bd_len(len, dma_max);
+			nbds++;
+		}
+
+		/*
 		 * If there are no enough BDs: try to recycle more
 		 */
-		if (srp->tx_free <= 1)
+		if (srp->tx_free <= nbds)
 			(void) bge_recycle(bgep, bsp);
 
 		/*
-		 * Reserved required BDs: 1 is enough
+		 * Reserve the BDs
 		 */
-		if (!bge_atomic_reserve(&srp->tx_free, 1)) {
+		if (!bge_atomic_reserve(&srp->tx_free, nbds)) {
 			srp->tx_nobd++;
 			break;
 		}
@@ -414,46 +495,59 @@ start_tx:
 		 * Go straight to claiming our already-reserved places
 		 * on the train!
 		 */
-		ASSERT(pktp->txbuf_item != NULL);
 		txbuf_item = pktp->txbuf_item;
 		pktp->txbuf_item = NULL;
 		pktp->tx_ready = B_FALSE;
 
-		txbuf = txbuf_item->item;
 		ASSERT(txbuf->copy_len != 0);
 		(void) ddi_dma_sync(txbuf->buf.dma_hdl,  0,
 		    txbuf->copy_len, DDI_DMA_SYNC_FORDEV);
 
-		ssbdp = &srp->sw_sbds[tx_next];
-		ASSERT(ssbdp->pbuf == NULL);
-		ssbdp->pbuf = txbuf_item;
-
 		/*
-		 * Setting hardware send buffer descriptor
+		 * Setting hardware send buffer descriptors.  Every BD of
+		 * the packet gets the same flags, except that only the
+		 * last is marked PACKET_END.
 		 */
-		hw_sbd_p = DMA_VPTR(ssbdp->desc);
-		hw_sbd_p->flags = 0;
-		hw_sbd_p->host_buf_addr = txbuf->buf.cookie.dmac_laddress;
-		hw_sbd_p->len = txbuf->copy_len;
+		flags = 0;
+		addr = txbuf->buf.cookie.dmac_laddress;
 		if (pktp->vlan_tci != 0) {
-			hw_sbd_p->vlan_tci = pktp->vlan_tci;
-			hw_sbd_p->host_buf_addr += VLAN_TAGSZ;
-			hw_sbd_p->flags |= SBD_FLAG_VLAN_TAG;
+			addr += VLAN_TAGSZ;
+			flags |= SBD_FLAG_VLAN_TAG;
 		}
 		if (pktp->pflags & HCK_IPV4_HDRCKSUM)
-			hw_sbd_p->flags |= SBD_FLAG_IP_CKSUM;
+			flags |= SBD_FLAG_IP_CKSUM;
 		if (pktp->pflags & HCK_FULLCKSUM)
-			hw_sbd_p->flags |= SBD_FLAG_TCP_UDP_CKSUM;
+			flags |= SBD_FLAG_TCP_UDP_CKSUM;
 		if (!(bgep->chipid.flags & CHIP_FLAG_NO_JUMBO) &&
 		    (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
 		     DEVICE_5725_SERIES_CHIPSETS(bgep) ||
 		     DEVICE_57765_SERIES_CHIPSETS(bgep)) &&
-		    (txbuf->copy_len > ETHERMAX))
-			hw_sbd_p->flags |= SBD_FLAG_JMB_PKT;
+		    (txbuf->copy_len > ETHERMAX + VLAN_TAGSZ))
+			flags |= SBD_FLAG_JMB_PKT;
+
+		for (len = txbuf->copy_len; len != 0; len -= bdlen) {
+			bdlen = bge_send_bd_len(len, dma_max);
+			ssbdp = &srp->sw_sbds[tx_next];
+			ASSERT(ssbdp->pbuf == NULL);
+			hw_sbd_p = DMA_VPTR(ssbdp->desc);
+			hw_sbd_p->flags = flags;
+			hw_sbd_p->host_buf_addr = addr;
+			hw_sbd_p->len = bdlen;
+			if (pktp->vlan_tci != 0)
+				hw_sbd_p->vlan_tci = pktp->vlan_tci;
+			addr += bdlen;
+			tx_next = NEXT(tx_next, srp->desc.nslots);
+			bdcount++;
+		}
+
+		/*
+		 * The buffer stays with the last BD, so that it is not
+		 * recycled until the chip has read all of the packet.
+		 */
 		hw_sbd_p->flags |= SBD_FLAG_PACKET_END;
+		ssbdp->pbuf = txbuf_item;
 
 		txfill_next = NEXT(txfill_next, BGE_SEND_BUF_MAX);
-		tx_next = NEXT(tx_next, srp->desc.nslots);
 	}
 
 	/*
@@ -468,11 +562,11 @@ start_tx:
 			    (srp->desc.nslots - srp->tx_next) *
 			    sizeof (bge_sbd_t),
 			    DDI_DMA_SYNC_FORDEV);
-			count -= srp->desc.nslots - srp->tx_next;
+			bdcount -= srp->desc.nslots - srp->tx_next;
 			ssbdp = &srp->sw_sbds[0];
 		}
 		(void) ddi_dma_sync(ssbdp->desc.dma_hdl,  0,
-		    count*sizeof (bge_sbd_t), DDI_DMA_SYNC_FORDEV);
+		    bdcount*sizeof (bge_sbd_t), DDI_DMA_SYNC_FORDEV);
 		bge_mbx_put(bgep, srp->chip_mbx_reg, tx_next);
 		srp->tx_next = tx_next;
 		atomic_or_32(&bgep->watchdog, 1);
