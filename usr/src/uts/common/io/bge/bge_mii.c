@@ -2030,6 +2030,57 @@ static const phys_ops_t serdes_ops = {
 #define	BGE_DBG		BGE_DBG_PHYS	/* debug flag for this code	*/
 
 /*
+ * MAC asks for the transceiver ID on every statistics read.  Two MDIO
+ * transactions under genlock can keep an interrupt waiting even when
+ * the counters are up to date.  The ID belongs to the selected PHY and
+ * survives link changes and resets of that same PHY.
+ *
+ * Read both halves under one firmware grant.  A missing PHY or failed
+ * transaction reads as all ones.  Leave the cache empty for a retry.
+ * Report access handle faults separately so each caller can retain its
+ * service impact policy.
+ */
+int
+bge_phys_id(bge_t *bgep, uint64_t *val)
+{
+	uint16_t hi, lo, block;
+	uint32_t id = ~0U;
+	boolean_t cacheable = B_TRUE;
+
+	ASSERT(mutex_owned(bgep->genlock));
+
+	if (bgep->phy_id != 0) {
+		*val = bgep->phy_id;
+		return (0);
+	}
+
+	if (bge_mii_hold(bgep) == 0) {
+		/*
+		 * A 571x SerDes can have another register block selected.
+		 * Keep the live read in that case, but do not retain it or
+		 * change the block on behalf of a statistics reader.
+		 */
+		if (BGE_571X_SERDES(bgep)) {
+			cacheable = bge_mii_get16_st(bgep, BGE_SERDES_BLOCK,
+			    &block) == 0 && block == 0;
+		}
+		if (bge_mii_get16_st(bgep, MII_PHYIDH, &hi) == 0 &&
+		    bge_mii_get16_st(bgep, MII_PHYIDL, &lo) == 0)
+			id = ((uint32_t)hi << 16) | lo;
+		bge_mii_release(bgep);
+	}
+
+	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK) {
+		*val = ~0U;
+		return (EIO);
+	}
+	if (cacheable && id != 0 && id != ~0U)
+		bgep->phy_id = id;
+	*val = id;
+	return (0);
+}
+
+/*
  * Here we have to determine which media we're using (copper or serdes).
  * Once that's done, we can initialise the physical layer appropriately.
  */
@@ -2037,6 +2088,7 @@ int
 bge_phys_init(bge_t *bgep)
 {
 	uint32_t regval;
+	uint64_t id;
 
 	BGE_TRACE(("bge_phys_init($%p)", (void *)bgep));
 
@@ -2048,6 +2100,7 @@ bge_phys_init(bge_t *bgep)
 	 * a PHY. BCM5714S/BCM5715S are not supported.It are based on
 	 * BCM800x PHY.
 	 */
+	bgep->phy_id = 0;
 	bgep->phy_mii_addr = 1;
 
 	if (DEVICE_5717_SERIES_CHIPSETS(bgep)) {
@@ -2085,6 +2138,14 @@ bge_phys_init(bge_t *bgep)
 		mutex_exit(bgep->genlock);
 		return (EIO);
 	}
+
+	/*
+	 * Prime the cache before publishing the kstats.  Identification
+	 * is optional and legacy SerDes ports may have no MDIO PHY.
+	 */
+	if ((!(bgep->chipid.flags & CHIP_FLAG_SERDES) ||
+	    BGE_571X_SERDES(bgep)) && bge_phys_id(bgep, &id) != 0)
+		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_UNAFFECTED);
 	mutex_exit(bgep->genlock);
 	return (0);
 }

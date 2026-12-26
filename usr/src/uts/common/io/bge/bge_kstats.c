@@ -267,8 +267,32 @@ bge_stats_reg_update(bge_t *bgep)
 	    bge_reg_get32(bgep, STAT_ETHER_UNDERSIZE_REG);
 	pstats->nicNoMoreRxBDs +=
 	    bge_reg_get32(bgep, STAT_NO_MORE_RX_BDS_REG);
-	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
+	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK) {
+		bgep->stats_reg_time = 0;
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_UNAFFECTED);
+	} else {
+		bgep->stats_reg_time = gethrtime();
+	}
+}
+
+/*
+ * Share the MAC register totals between MAC callbacks and the statistics
+ * kstat.  Sweeping the clear-on-read registers on every request can starve
+ * an interrupt waiting for genlock.  Reuse a successful sweep, including
+ * one by the cyclic, for one millisecond.  Hold genlock while using the
+ * returned totals.
+ */
+static const bge_statistics_reg_t *
+bge_mac_reg_stats(bge_t *bgep)
+{
+	ASSERT(mutex_owned(bgep->genlock));
+	ASSERT(bgep->chipid.statistic_type == BGE_STAT_REG);
+
+	if (bgep->stats_reg_time == 0 ||
+	    gethrtime() - bgep->stats_reg_time >= MSEC2NSEC(1))
+		bge_stats_reg_update(bgep);
+
+	return (bgep->pstats);
 }
 
 static int
@@ -276,7 +300,6 @@ bge_statistics_update(kstat_t *ksp, int flag)
 {
 	bge_t *bgep;
 	bge_statistics_t *bstp;
-	bge_statistics_reg_t *pstats;
 	kstat_named_t *knp;
 	const bge_ksindex_t *ksip;
 
@@ -308,10 +331,13 @@ bge_statistics_update(kstat_t *ksp, int flag)
 			knp->value.ui64 = bstp->a[ksip->index];
 		mutex_exit(bgep->genlock);
 	} else {
-		pstats = bgep->pstats;
+		bge_statistics_reg_t snapshot;
+		const bge_statistics_reg_t *pstats = &snapshot;
+
 		mutex_enter(bgep->genlock);
-		bge_stats_reg_update(bgep);
+		snapshot = *bge_mac_reg_stats(bgep);
 		mutex_exit(bgep->genlock);
+
 		(knp++)->value.ui64 = (uint64_t)(pstats->ifHCOutOctets);
 		(knp++)->value.ui64 = (uint64_t)(pstats->etherStatsCollisions);
 		(knp++)->value.ui64 = (uint64_t)(pstats->outXonSent);
@@ -666,10 +692,10 @@ bge_phydata_update(kstat_t *ksp, int flag)
 			break;
 
 		case MII_PHYIDH:
-			knp->value.ui64 = bge_mii_get16(bgep, MII_PHYIDH);
-			knp->value.ui64 <<= 16;
-			knp->value.ui64 |= bge_mii_get16(bgep, MII_PHYIDL);
-			break;
+			if (bge_phys_id(bgep, &knp->value.ui64) != 0)
+				goto failed;
+			mutex_exit(bgep->genlock);
+			continue;
 
 		case EEE_MODE_REG:
 			knp->value.ui64 = 0;
@@ -685,16 +711,17 @@ bge_phydata_update(kstat_t *ksp, int flag)
 			knp->value.ui64 = bge_mii_get16(bgep, ksip->index);
 			break;
 		}
-		if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK) {
-			ddi_fm_service_impact(bgep->devinfo,
-			    DDI_SERVICE_DEGRADED);
-			mutex_exit(bgep->genlock);
-			return (EIO);
-		}
+		if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
+			goto failed;
 		mutex_exit(bgep->genlock);
 	}
 
 	return (0);
+
+failed:
+	ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
+	mutex_exit(bgep->genlock);
+	return (EIO);
 }
 
 static kstat_t *
@@ -823,7 +850,7 @@ static int
 bge_m_stat_locked(bge_t *bgep, uint_t stat, uint64_t *val)
 {
 	bge_statistics_t *bstp;
-	bge_statistics_reg_t *pstats;
+	const bge_statistics_reg_t *pstats;
 
 	ASSERT(mutex_owned(bgep->genlock));
 	if (bgep->bge_chip_state != BGE_CHIP_RUNNING) {
@@ -835,9 +862,6 @@ bge_m_stat_locked(bge_t *bgep, uint_t stat, uint64_t *val)
 			return (EIO);
 		DMA_SYNC(bgep->statistics, DDI_DMA_SYNC_FORKERNEL);
 		bstp = DMA_VPTR(bgep->statistics);
-	} else {
-		pstats = bgep->pstats;
-		bge_stats_reg_update(bgep);
 	}
 
 	switch (stat) {
@@ -850,35 +874,35 @@ bge_m_stat_locked(bge_t *bgep, uint_t stat, uint64_t *val)
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.ifHCInMulticastPkts;
 		else
-			*val = pstats->ifHCInMulticastPkts;
+			*val = bge_mac_reg_stats(bgep)->ifHCInMulticastPkts;
 		break;
 
 	case MAC_STAT_BRDCSTRCV:
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.ifHCInBroadcastPkts;
 		else
-			*val = pstats->ifHCInBroadcastPkts;
+			*val = bge_mac_reg_stats(bgep)->ifHCInBroadcastPkts;
 		break;
 
 	case MAC_STAT_MULTIXMT:
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.ifHCOutMulticastPkts;
 		else
-			*val = pstats->ifHCOutMulticastPkts;
+			*val = bge_mac_reg_stats(bgep)->ifHCOutMulticastPkts;
 		break;
 
 	case MAC_STAT_BRDCSTXMT:
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.ifHCOutBroadcastPkts;
 		else
-			*val = pstats->ifHCOutBroadcastPkts;
+			*val = bge_mac_reg_stats(bgep)->ifHCOutBroadcastPkts;
 		break;
 
 	case MAC_STAT_NORCVBUF:
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.ifInDiscards;
 		else
-			*val = pstats->nicNoMoreRxBDs;
+			*val = bge_mac_reg_stats(bgep)->nicNoMoreRxBDs;
 		break;
 
 	case MAC_STAT_IERRORS:
@@ -889,6 +913,7 @@ bge_m_stat_locked(bge_t *bgep, uint_t stat, uint64_t *val)
 			    bstp->s.etherStatsUndersizePkts +
 			    bstp->s.etherStatsJabbers;
 		} else {
+			pstats = bge_mac_reg_stats(bgep);
 			*val = pstats->dot3StatsFCSErrors +
 			    pstats->dot3StatsAlignmentErrors +
 			    pstats->dot3StatsFrameTooLongs +
@@ -915,99 +940,109 @@ bge_m_stat_locked(bge_t *bgep, uint_t stat, uint64_t *val)
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.etherStatsCollisions;
 		else
-			*val = pstats->etherStatsCollisions;
+			*val = bge_mac_reg_stats(bgep)->etherStatsCollisions;
 		break;
 
 	case MAC_STAT_RBYTES:
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.ifHCInOctets;
 		else
-			*val = pstats->ifHCInOctets;
+			*val = bge_mac_reg_stats(bgep)->ifHCInOctets;
 		break;
 
 	case MAC_STAT_IPACKETS:
-		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
+		if (bgep->chipid.statistic_type == BGE_STAT_BLK) {
 			*val = bstp->s.ifHCInUcastPkts +
 			    bstp->s.ifHCInMulticastPkts +
 			    bstp->s.ifHCInBroadcastPkts;
-		else
+		} else {
+			pstats = bge_mac_reg_stats(bgep);
 			*val = pstats->ifHCInUcastPkts +
 			    pstats->ifHCInMulticastPkts +
 			    pstats->ifHCInBroadcastPkts;
+		}
 		break;
 
 	case MAC_STAT_OBYTES:
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.ifHCOutOctets;
 		else
-			*val = pstats->ifHCOutOctets;
+			*val = bge_mac_reg_stats(bgep)->ifHCOutOctets;
 		break;
 
 	case MAC_STAT_OPACKETS:
-		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
+		if (bgep->chipid.statistic_type == BGE_STAT_BLK) {
 			*val = bstp->s.ifHCOutUcastPkts +
 			    bstp->s.ifHCOutMulticastPkts +
 			    bstp->s.ifHCOutBroadcastPkts;
-		else
+		} else {
+			pstats = bge_mac_reg_stats(bgep);
 			*val = pstats->ifHCOutUcastPkts +
 			    pstats->ifHCOutMulticastPkts +
 			    pstats->ifHCOutBroadcastPkts;
+		}
 		break;
 
 	case ETHER_STAT_ALIGN_ERRORS:
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.dot3StatsAlignmentErrors;
 		else
-			*val = pstats->dot3StatsAlignmentErrors;
+			*val = bge_mac_reg_stats(bgep)->
+			    dot3StatsAlignmentErrors;
 		break;
 
 	case ETHER_STAT_FCS_ERRORS:
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.dot3StatsFCSErrors;
 		else
-			*val = pstats->dot3StatsFCSErrors;
+			*val = bge_mac_reg_stats(bgep)->dot3StatsFCSErrors;
 		break;
 
 	case ETHER_STAT_FIRST_COLLISIONS:
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.dot3StatsSingleCollisionFrames;
 		else
-			*val = pstats->dot3StatsSingleCollisionFrames;
+			*val = bge_mac_reg_stats(bgep)->
+			    dot3StatsSingleCollisionFrames;
 		break;
 
 	case ETHER_STAT_MULTI_COLLISIONS:
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.dot3StatsMultipleCollisionFrames;
 		else
-			*val = pstats->dot3StatsMultipleCollisionFrames;
+			*val = bge_mac_reg_stats(bgep)->
+			    dot3StatsMultipleCollisionFrames;
 		break;
 
 	case ETHER_STAT_DEFER_XMTS:
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.dot3StatsDeferredTransmissions;
 		else
-			*val = pstats->dot3StatsDeferredTransmissions;
+			*val = bge_mac_reg_stats(bgep)->
+			    dot3StatsDeferredTransmissions;
 		break;
 
 	case ETHER_STAT_TX_LATE_COLLISIONS:
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.dot3StatsLateCollisions;
 		else
-			*val = pstats->dot3StatsLateCollisions;
+			*val = bge_mac_reg_stats(bgep)->dot3StatsLateCollisions;
 		break;
 
 	case ETHER_STAT_EX_COLLISIONS:
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.dot3StatsExcessiveCollisions;
 		else
-			*val = pstats->dot3StatsExcessiveCollisions;
+			*val = bge_mac_reg_stats(bgep)->
+			    dot3StatsExcessiveCollisions;
 		break;
 
 	case ETHER_STAT_MACXMT_ERRORS:
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.dot3StatsInternalMacTransmitErrors;
 		else
-			*val = bgep->pstats->dot3StatsInternalMacTransmitErrors;
+			*val = bge_mac_reg_stats(bgep)->
+			    dot3StatsInternalMacTransmitErrors;
 		break;
 
 	case ETHER_STAT_CARRIER_ERRORS:
@@ -1021,7 +1056,7 @@ bge_m_stat_locked(bge_t *bgep, uint_t stat, uint64_t *val)
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.dot3StatsFrameTooLongs;
 		else
-			*val = pstats->dot3StatsFrameTooLongs;
+			*val = bge_mac_reg_stats(bgep)->dot3StatsFrameTooLongs;
 		break;
 
 #if (MAC_VERSION > 1)
@@ -1029,7 +1064,7 @@ bge_m_stat_locked(bge_t *bgep, uint_t stat, uint64_t *val)
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.etherStatsUndersizePkts;
 		else
-			*val = pstats->etherStatsUndersizePkts;
+			*val = bge_mac_reg_stats(bgep)->etherStatsUndersizePkts;
 		break;
 #endif
 
@@ -1038,13 +1073,9 @@ bge_m_stat_locked(bge_t *bgep, uint_t stat, uint64_t *val)
 		break;
 
 	case ETHER_STAT_XCVR_ID:
-		*val = bge_mii_get16(bgep, MII_PHYIDH);
-		*val <<= 16;
-		*val |= bge_mii_get16(bgep, MII_PHYIDL);
-		if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK) {
+		if (bge_phys_id(bgep, val) != 0)
 			ddi_fm_service_impact(bgep->devinfo,
 			    DDI_SERVICE_UNAFFECTED);
-		}
 		break;
 
 	case ETHER_STAT_XCVR_INUSE:

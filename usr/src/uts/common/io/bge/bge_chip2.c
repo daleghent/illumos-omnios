@@ -5606,6 +5606,8 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 		goto start_failed;
 	}
 
+	/* Keep the running totals, but take a fresh sample after reset. */
+	bgep->stats_reg_time = 0;
 	bgep->bge_chip_state = BGE_CHIP_RUNNING;
 	if (reset_phys) {
 		bgep->link_state = state;

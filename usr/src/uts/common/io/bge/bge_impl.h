@@ -952,9 +952,10 @@ typedef struct bge {
 	link_state_t		link_state;
 
 	/*
-	 * Physical layer: copper only
+	 * Physical layer state protected by genlock
 	 */
-	bge_regno_t		phy_mii_addr;	/* should be (const) 1!	*/
+	bge_regno_t		phy_mii_addr;	/* selected MDIO address */
+	uint32_t		phy_id;		/* zero until identified */
 	boolean_t		phy_retry;	/* incomplete link sample */
 	uint16_t		phy_gen_status;
 	uint16_t		phy_aux_status;
@@ -974,6 +975,7 @@ typedef struct bge {
 	/*
 	 * Miscellaneous operating variables (protected by genlock)
 	 */
+	hrtime_t		stats_reg_time;	/* last good sweep, or 0 */
 	uint64_t		chip_resets;	/* # of chip RESETs	*/
 	uint64_t		missed_dmas;	/* # of missed DMAs	*/
 	uint64_t		missed_updates;	/* # of missed updates	*/
@@ -1382,6 +1384,7 @@ int bge_reprogram(bge_t *);
 void bge_eee_init(bge_t *bgep);
 void bge_eee_enable(bge_t * bgep);
 int bge_phys_init(bge_t *bgep);
+int bge_phys_id(bge_t *bgep, uint64_t *val);
 void bge_phys_reset(bge_t *bgep);
 int bge_phys_idle(bge_t *bgep);
 int bge_phys_update(bge_t *bgep);
