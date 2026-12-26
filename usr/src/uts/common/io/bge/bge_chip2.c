@@ -3722,6 +3722,26 @@ bge_chip_stop(bge_t *bgep, boolean_t fault)
 }
 
 /*
+ * Wait for the bootcode that a power-on started to finish.  It shows that
+ * it is done as at the end of a reset, by writing the ones complement of
+ * T3_MAGIC_NUMBER to GENCOMM.  This never fails: after a second, go on.
+ */
+static void
+bge_wait_bootcode(bge_t *bgep)
+{
+	uint32_t gen;
+	uint32_t i;
+
+	for (i = 0; i < 1000; ++i) {
+		gen = bge_nic_get64(bgep, NIC_MEM_GENCOMM) >> 32;
+		if (gen == ~T3_MAGIC_NUMBER)
+			break;
+		drv_usecwait(1000);
+	}
+	BGE_DEBUG(("bge_wait_bootcode($%p): waited %d ms", (void *)bgep, i));
+}
+
+/*
  * Poll for completion of chip's ROM firmware; also, at least on the
  * first time through, find and return the hardware MAC address, if any.
  */
@@ -3794,6 +3814,39 @@ bge_poll_firmware(bge_t *bgep)
 }
 
 /*
+ * On the 5717, 5718, 5719 and 5720 the MAC clock can run slowly while a
+ * port has no link, and the bootcode may then not finish in time after a
+ * reset.  Force the MAC clock to full speed from just before the reset
+ * until the bootcode is done.
+ */
+static void
+bge_chip_mac_clock_override(bge_t *bgep, boolean_t on)
+{
+	bge_regno_t reg;
+	uint32_t bit;
+
+	switch (bgep->chipid.device) {
+	case DEVICE_ID_5717:
+	case DEVICE_ID_5718:
+		reg = CPMU_CLCK_ORIDE_EN_REG;
+		bit = CPMU_CLCK_ORIDE_EN_MAC_CLCK;
+		break;
+	case DEVICE_ID_5719:
+	case DEVICE_ID_5720:
+		reg = CPMU_CLCK_ORIDE_REG;
+		bit = CPMU_CLCK_ORIDE_MAC_ORIDE_EN;
+		break;
+	default:
+		return;
+	}
+
+	if (on)
+		bge_reg_set32(bgep, reg, bit);
+	else
+		bge_reg_clr32(bgep, reg, bit);
+}
+
+/*
  * Maximum times of trying to get the NVRAM access lock
  * by calling bge_nvmem_acquire()
  */
@@ -3840,6 +3893,18 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 		bge_chip_stop(bgep, B_FALSE);
 		break;
 	}
+
+	/*
+	 * Soon after a power-on, which is possible at attach and on resume,
+	 * the bootcode may still be running.  Let it finish before the reset
+	 * below, or it can complete the firmware handshake for that reset
+	 * before the reset has happened.
+	 */
+	if ((DEVICE_5717_SERIES_CHIPSETS(bgep) ||
+	    DEVICE_5725_SERIES_CHIPSETS(bgep)) &&
+	    (bgep->bge_chip_state == BGE_CHIP_INITIAL || bgep->bootcode_wait))
+		bge_wait_bootcode(bgep);
+	bgep->bootcode_wait = B_FALSE;
 
 	mhcr_base = MHCR_ENABLE_INDIRECT_ACCESS |
 	            MHCR_ENABLE_PCI_STATE_RW |
@@ -3910,7 +3975,8 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 	if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
 	    DEVICE_5725_SERIES_CHIPSETS(bgep) ||
 	    DEVICE_57765_SERIES_CHIPSETS(bgep)) {
-		bge_reg_set32(bgep, FAST_BOOT_PC, 0);
+		/* Make the bootcode do a full start after the reset */
+		bge_reg_put32(bgep, FAST_BOOT_PC, 0);
 		if (!bge_chip_enable_engine(bgep, MEMORY_ARBITER_MODE_REG, 0))
 			retval = DDI_FAILURE;
 	}
@@ -3922,6 +3988,7 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 #endif
 	pci_config_put32(bgep->cfg_handle, PCI_CONF_BGE_MHCR, mhcr);
 
+	bge_chip_mac_clock_override(bgep, B_TRUE);
 	if (!bge_chip_reset_engine(bgep, MISC_CONFIG_REG))
 		retval = DDI_FAILURE;
 
@@ -3965,16 +4032,9 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 	 * Steps 12-13: enable writing to the PCI state & clock
 	 * control registers -- not required; we aren't going to
 	 * use those features.
-	 * Steps 14-15: Configure DMA endianness options.  See
-	 * the comments on the setting of the MHCR above.
+	 * Steps 14-15: Configure DMA endianness options -- done below,
+	 * once the bootcode has finished.
 	 */
-	tmp = MODE_WORD_SWAP_FRAME | MODE_BYTE_SWAP_FRAME;
-#ifdef _BIG_ENDIAN
-	tmp |= (MODE_WORD_SWAP_NONFRAME | MODE_BYTE_SWAP_NONFRAME);
-#endif
-	if (bgep->asf_enabled)
-		tmp |= MODE_HOST_STACK_UP;
-	bge_reg_put32(bgep, MODE_CONTROL_REG, tmp);
 
 	if (bgep->asf_enabled) {
 #ifdef __sparc
@@ -4025,18 +4085,29 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 #endif
 	}
 
-	bge_ape_unlock(bgep, BGE_APE_LOCK_GRC);
-
 	/*
 	 * Steps 16-17: poll for firmware completion
 	 */
 	mac = bge_poll_firmware(bgep);
 
-	if (bgep->chipid.device == DEVICE_ID_5720) {
-		tmp = bge_reg_get32(bgep, CPMU_CLCK_ORIDE_REG);
-		bge_reg_put32(bgep, CPMU_CLCK_ORIDE_REG,
-		              (tmp & ~CPMU_CLCK_ORIDE_MAC_ORIDE_EN));
-	}
+	/*
+	 * Steps 14-15: Configure DMA endianness options.  See the
+	 * comments on the setting of the MHCR above.  This waits for
+	 * the bootcode, as writing the mode control register while the
+	 * bootcode still runs races with it and can make the PCIe link
+	 * drop.
+	 */
+	tmp = MODE_WORD_SWAP_FRAME | MODE_BYTE_SWAP_FRAME;
+#ifdef _BIG_ENDIAN
+	tmp |= (MODE_WORD_SWAP_NONFRAME | MODE_BYTE_SWAP_NONFRAME);
+#endif
+	if (bgep->asf_enabled)
+		tmp |= MODE_HOST_STACK_UP;
+	bge_reg_put32(bgep, MODE_CONTROL_REG, tmp);
+
+	bge_ape_unlock(bgep, BGE_APE_LOCK_GRC);
+
+	bge_chip_mac_clock_override(bgep, B_FALSE);
 
 	/*
 	 * The 5725 and 5727 can stall transmit at 100 Mb/s with traffic

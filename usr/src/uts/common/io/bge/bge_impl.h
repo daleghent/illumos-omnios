@@ -906,6 +906,7 @@ typedef struct bge {
 	boolean_t		recv_hw_tcp_csum;
 	boolean_t		promisc;
 	boolean_t		manual_reset;
+	boolean_t		bootcode_wait;	/* resumed: power was off */
 
 	/*
 	 * Miscellaneous operating variables (not synchronised)

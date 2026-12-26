@@ -3332,6 +3332,7 @@ bge_resume(dev_info_t *devinfo)
 	 * All OK, reinitialise h/w & kick off GLD scheduling
 	 */
 	mutex_enter(bgep->genlock);
+	bgep->bootcode_wait = B_TRUE;
 	if (bge_restart(bgep, B_TRUE) != DDI_SUCCESS) {
 		(void) bge_check_acc_handle(bgep, bgep->cfg_handle);
 		(void) bge_check_acc_handle(bgep, bgep->io_handle);
