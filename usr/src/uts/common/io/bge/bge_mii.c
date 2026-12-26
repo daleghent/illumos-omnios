@@ -1938,6 +1938,34 @@ bge_phys_check(bge_t *bgep)
 	ASSERT(mutex_owned(bgep->genlock));
 
 	/*
+	 * In MAC loopback the MAC returns every frame itself, whatever the
+	 * PHY says, so the link is up at the speed and duplex the MAC is
+	 * set for.  Otherwise nothing would be sent.
+	 */
+	if (bgep->param_loop_mode == BGE_LOOP_INTERNAL_MAC) {
+		bgep->lb_recheck = B_FALSE;
+		if (bgep->mac_lb_link)
+			return (B_FALSE);
+		bgep->mac_lb_link = B_TRUE;
+		bgep->param_link_up = B_TRUE;
+		bgep->param_link_speed = 1000;
+		bgep->param_link_duplex = LINK_DUPLEX_FULL;
+		bgep->link_state = LINK_STATE_UNKNOWN;
+		return (B_TRUE);
+	}
+
+	/*
+	 * After a loopback mode change the PHY status may read the same as
+	 * before, yet the speed and duplex were forced for the old mode, so
+	 * ask the PHY again rather than keep them.
+	 */
+	if (bgep->mac_lb_link || bgep->lb_recheck) {
+		bgep->mac_lb_link = B_FALSE;
+		bgep->lb_recheck = B_FALSE;
+		return ((*bgep->physops->phys_check)(bgep, B_TRUE));
+	}
+
+	/*
 	 * Force a link recheck if current state is unknown.
 	 * phys_check() returns TRUE if the link status changed,
 	 * FALSE otherwise.

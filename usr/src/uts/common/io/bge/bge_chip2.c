@@ -3610,6 +3610,31 @@ bge_sync_mac_modes(bge_t *bgep)
 	    (void *)bgep, regval, macmode));
 
 	/*
+	 * While the PHY has no link, the CPMU's link-aware modes slow the
+	 * MAC clock, and MAC loopback then returns nothing.  Turn them off
+	 * for as long as MAC loopback is on, and put back the setting the
+	 * boot code chose when it ends.
+	 */
+	if (DEVICE_HAS_CPMU(bgep)) {
+		uint32_t cpmu, lbits;
+
+		lbits = CPMU_CTRL_LINK_AWARE_MODE | CPMU_CTRL_LINK_SPEED_MODE;
+		cpmu = regval = bge_reg_get32(bgep, CPMU_CTRL_REG);
+		if (bgep->param_loop_mode == BGE_LOOP_INTERNAL_MAC) {
+			if (!bgep->cpmu_lb_saved) {
+				bgep->cpmu_lb_bits = cpmu & lbits;
+				bgep->cpmu_lb_saved = B_TRUE;
+			}
+			cpmu &= ~lbits;
+		} else if (bgep->cpmu_lb_saved) {
+			cpmu = (cpmu & ~lbits) | bgep->cpmu_lb_bits;
+			bgep->cpmu_lb_saved = B_FALSE;
+		}
+		if (cpmu != regval)
+			bge_reg_put32(bgep, CPMU_CTRL_REG, cpmu);
+	}
+
+	/*
 	 * ... the Transmit MAC mode ...
 	 */
 	macmode = regval = bge_reg_get32(bgep, TRANSMIT_MAC_MODE_REG);

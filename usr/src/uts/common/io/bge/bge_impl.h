@@ -65,6 +65,7 @@ extern "C" {
 #include <inet/mi.h>
 #include <inet/nd.h>
 #include <sys/pattr.h>
+#include <sys/netlb.h>
 
 #include <sys/disp.h>
 #include <sys/cmn_err.h>
@@ -822,6 +823,10 @@ typedef struct bge {
 	boolean_t		ape_enabled;
 	boolean_t		ape_has_ncsi;
 	boolean_t		poll_cpmu_link;	/* APE firmware has ASF on */
+	boolean_t		mac_lb_link;	/* link forced up for MAC lb */
+	boolean_t		lb_recheck;	/* loop mode changed */
+	boolean_t		cpmu_lb_saved;	/* cpmu_lb_bits holds a value */
+	uint32_t		cpmu_lb_bits;	/* CPMU link modes before lb */
 
 	ddi_periodic_t		periodic_id;	/* periodical callback	*/
 	ddi_softintr_t		factotum_id;	/* factotum callback	*/

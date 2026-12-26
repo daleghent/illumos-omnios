@@ -1969,8 +1969,6 @@ bge_m_getcapab(void *arg, mac_capab_t cap, void *cap_data)
 	return (B_TRUE);
 }
 
-#ifdef NOT_SUPPORTED_XXX
-
 /*
  * Loopback ioctl code
  */
@@ -1983,6 +1981,54 @@ static lb_property_t loopmodes[] = {
 	{ internal,	"PHY",		BGE_LOOP_INTERNAL_PHY	},
 	{ internal,	"MAC",		BGE_LOOP_INTERNAL_MAC	}
 };
+
+/*
+ * Tell whether a loopback mode can be used on this chip and its media.
+ *
+ * External loopback runs at one of the speeds of the line, so the speeds
+ * that the media cannot do are not offered: the Fast Ethernet chips (5906
+ * and 5702FE) have no 1000 Mb/s, and a SerDes (1000BASE-X) port has
+ * nothing but 1000 Mb/s.  MAC loopback returns nothing on a BCM5719:
+ * every frame is sent, and arrives counted as a bad FCS.
+ */
+static boolean_t
+bge_loop_mode_ok(bge_t *bgep, uint32_t mode)
+{
+	boolean_t serdes = (bgep->chipid.flags & CHIP_FLAG_SERDES) != 0;
+	boolean_t fast_only = DEVICE_5906_SERIES_CHIPSETS(bgep) ||
+	    bgep->chipid.device == DEVICE_ID_5702fe;
+
+	switch (mode) {
+	case BGE_LOOP_NONE:
+	case BGE_LOOP_INTERNAL_PHY:
+		return (B_TRUE);
+	case BGE_LOOP_EXTERNAL_1000:
+		return (!fast_only);
+	case BGE_LOOP_EXTERNAL_100:
+	case BGE_LOOP_EXTERNAL_10:
+		return (!serdes);
+	case BGE_LOOP_INTERNAL_MAC:
+		return (bgep->chipid.device != DEVICE_ID_5719);
+	default:
+		return (B_FALSE);
+	}
+}
+
+/*
+ * Copy the loopback modes that this device offers into <out>, which has
+ * room for all of loopmodes[], and return how many there are.  The same
+ * test decides which modes LB_SET_MODE accepts.
+ */
+static uint_t
+bge_loop_modes(bge_t *bgep, lb_property_t *out)
+{
+	uint_t i, n = 0;
+
+	for (i = 0; i < sizeof (loopmodes) / sizeof (loopmodes[0]); i++)
+		if (bge_loop_mode_ok(bgep, loopmodes[i].value))
+			out[n++] = loopmodes[i];
+	return (n);
+}
 
 static enum ioc_reply
 bge_set_loop_mode(bge_t *bgep, uint32_t mode)
@@ -2008,6 +2054,8 @@ bge_set_loop_mode(bge_t *bgep, uint32_t mode)
 	case BGE_LOOP_EXTERNAL_10:
 	case BGE_LOOP_INTERNAL_PHY:
 	case BGE_LOOP_INTERNAL_MAC:
+		if (!bge_loop_mode_ok(bgep, mode))
+			return (IOC_INVAL);
 		break;
 	}
 
@@ -2016,6 +2064,7 @@ bge_set_loop_mode(bge_t *bgep, uint32_t mode)
 	 * the PHY and/or MAC for the new mode ...
 	 */
 	bgep->param_loop_mode = mode;
+	bgep->lb_recheck = B_TRUE;
 	return (IOC_RESTART_ACK);
 }
 
@@ -2024,7 +2073,9 @@ bge_loop_ioctl(bge_t *bgep, queue_t *wq, mblk_t *mp, struct iocblk *iocp)
 {
 	lb_info_sz_t *lbsp;
 	lb_property_t *lbpp;
+	lb_property_t modes[sizeof (loopmodes) / sizeof (loopmodes[0])];
 	uint32_t *lbmp;
+	uint_t nmodes;
 	int cmd;
 
 	_NOTE(ARGUNUSED(wq))
@@ -2046,14 +2097,15 @@ bge_loop_ioctl(bge_t *bgep, queue_t *wq, mblk_t *mp, struct iocblk *iocp)
 		if (iocp->ioc_count != sizeof (lb_info_sz_t))
 			return (IOC_INVAL);
 		lbsp = (void *)mp->b_cont->b_rptr;
-		*lbsp = sizeof (loopmodes);
+		*lbsp = bge_loop_modes(bgep, modes) * sizeof (modes[0]);
 		return (IOC_REPLY);
 
 	case LB_GET_INFO:
-		if (iocp->ioc_count != sizeof (loopmodes))
+		nmodes = bge_loop_modes(bgep, modes);
+		if (iocp->ioc_count != nmodes * sizeof (modes[0]))
 			return (IOC_INVAL);
 		lbpp = (void *)mp->b_cont->b_rptr;
-		bcopy(loopmodes, lbpp, sizeof (loopmodes));
+		bcopy(modes, lbpp, iocp->ioc_count);
 		return (IOC_REPLY);
 
 	case LB_GET_MODE:
@@ -2070,8 +2122,6 @@ bge_loop_ioctl(bge_t *bgep, queue_t *wq, mblk_t *mp, struct iocblk *iocp)
 		return (bge_set_loop_mode(bgep, *lbmp));
 	}
 }
-
-#endif /* NOT_SUPPORTED_XXX */
 
 /*
  * Specific bge IOCTLs, the gld module handles the generic ones.
@@ -2112,7 +2162,6 @@ bge_m_ioctl(void *arg, queue_t *wq, mblk_t *mp)
 	case BGE_HARD_RESET:
 		break;
 
-#ifdef NOT_SUPPORTED_XXX
 	case LB_GET_INFO_SIZE:
 	case LB_GET_INFO:
 	case LB_GET_MODE:
@@ -2120,7 +2169,6 @@ bge_m_ioctl(void *arg, queue_t *wq, mblk_t *mp)
 		/* FALLTHRU */
 	case LB_SET_MODE:
 		break;
-#endif
 
 	}
 
@@ -2164,14 +2212,12 @@ bge_m_ioctl(void *arg, queue_t *wq, mblk_t *mp)
 		status = bge_chip_ioctl(bgep, wq, mp, iocp);
 		break;
 
-#ifdef NOT_SUPPORTED_XXX
 	case LB_GET_INFO_SIZE:
 	case LB_GET_INFO:
 	case LB_GET_MODE:
 	case LB_SET_MODE:
 		status = bge_loop_ioctl(bgep, wq, mp, iocp);
 		break;
-#endif
 
 	}
 
@@ -4920,6 +4966,19 @@ bge_reprogram(bge_t *bgep)
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
 		status = IOC_INVAL;
 	}
+
+	/*
+	 * After a loopback mode change, settle the link state now: on a
+	 * port with no cable no link change interrupt will come to do it,
+	 * and the speed forced for the old mode would stay.
+	 */
+	if (bgep->lb_recheck) {
+		(void) bge_phys_check(bgep);
+		bgep->link_state = bgep->param_link_up ? LINK_STATE_UP :
+		    LINK_STATE_DOWN;
+		mac_link_update(bgep->mh, bgep->link_state);
+	}
+
 	if (bgep->intr_type == DDI_INTR_TYPE_MSI)
 		bge_chip_msi_trig(bgep);
 	return (status);
