@@ -41,7 +41,7 @@ dir  path=kernel group=sys
 dir  path=kernel/drv group=sys
 dir  path=kernel/drv/$(ARCH64) group=sys
 file path=kernel/drv/$(ARCH64)/bge group=sys
-file path=kernel/drv/bge.conf group=sys
+file path=kernel/drv/bge.conf group=sys preserve=renamenew
 dir  path=usr/share/man
 dir  path=usr/share/man/man4d
 file path=usr/share/man/man4d/bge.4d
