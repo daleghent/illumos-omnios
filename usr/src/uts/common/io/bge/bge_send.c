@@ -677,6 +677,8 @@ bge_send_serial(bge_t *bgep, send_ring_t *srp)
 	uint32_t bdcount;
 	uint32_t nbds;
 	uint32_t tx_next;
+	uint32_t first_bd;
+	uint32_t nslots;
 	uint32_t dma_max;
 	uint32_t len;
 	uint32_t bdlen;
@@ -708,6 +710,7 @@ bge_send_serial(bge_t *bgep, send_ring_t *srp)
 	dma_max = bge_send_dma_max(bgep);
 start_tx:
 	bdcount = 0;
+	first_bd = tx_next;
 	for (count = 0; count < bgep->param_drain_max; ++count) {
 		pktp = &srp->pktp[txfill_next];
 		if (!pktp->tx_ready) {
@@ -794,7 +797,12 @@ start_tx:
 			txbuf_item->next = NULL;
 			txbuf = txbuf_item->item;
 			ASSERT(txbuf->copy_len != 0);
-			(void) ddi_dma_sync(txbuf->buf.dma_hdl, 0,
+			/*
+			 * The buffer is a slice of a larger DMA area: the
+			 * offset is that of the slice within the handle.
+			 */
+			(void) ddi_dma_sync(txbuf->buf.dma_hdl,
+			    txbuf->buf.offset,
 			    txbuf->copy_len + addr_skip, DDI_DMA_SYNC_FORDEV);
 			addr = txbuf->buf.cookie.dmac_laddress + addr_skip;
 			addr_skip = 0;
@@ -827,16 +835,24 @@ start_tx:
 		bge_atomic_sub64(&srp->tx_flow, count);
 		srp->txfill_next = txfill_next;
 
-		if (srp->tx_next > tx_next) {
-			(void) ddi_dma_sync(ssbdp->desc.dma_hdl,  0,
-			    (srp->desc.nslots - srp->tx_next) *
-			    sizeof (bge_sbd_t),
+		/*
+		 * Sync the BDs written, which run from <first_bd> and may
+		 * wrap round the end of the ring.  Each BD is a slice of the
+		 * ring's DMA area, and the slices are contiguous, so the
+		 * first BD's offset starts the range.
+		 */
+		nslots = srp->desc.nslots;
+		ssbdp = &srp->sw_sbds[first_bd];
+		if (first_bd + bdcount > nslots) {
+			(void) ddi_dma_sync(ssbdp->desc.dma_hdl,
+			    ssbdp->desc.offset,
+			    (nslots - first_bd) * sizeof (bge_sbd_t),
 			    DDI_DMA_SYNC_FORDEV);
-			bdcount -= srp->desc.nslots - srp->tx_next;
+			bdcount -= nslots - first_bd;
 			ssbdp = &srp->sw_sbds[0];
 		}
-		(void) ddi_dma_sync(ssbdp->desc.dma_hdl,  0,
-		    bdcount*sizeof (bge_sbd_t), DDI_DMA_SYNC_FORDEV);
+		(void) ddi_dma_sync(ssbdp->desc.dma_hdl, ssbdp->desc.offset,
+		    bdcount * sizeof (bge_sbd_t), DDI_DMA_SYNC_FORDEV);
 		bge_mbx_put(bgep, srp->chip_mbx_reg, tx_next);
 		srp->tx_next = tx_next;
 		atomic_or_32(&bgep->watchdog, 1);
