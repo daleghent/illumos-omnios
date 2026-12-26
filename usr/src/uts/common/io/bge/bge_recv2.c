@@ -22,6 +22,7 @@
 /*
  * Copyright 2010 Sun Microsystems, Inc.  All rights reserved.
  * Use is subject to license terms.
+ * Copyright 2026 RackTop Systems, Inc.
  */
 
 #include "bge_impl.h"
@@ -132,14 +133,12 @@ bge_receive_packet(bge_t *bgep, bge_rbd_t *hw_rbd_p, recv_ring_t *rrp)
 
 	len = hw_rbd.len;
 
-#ifdef BGE_IPMI_ASF
 	/*
 	 * When IPMI/ASF is enabled, VLAN tag must be stripped.
 	 */
 	if (bgep->asf_enabled && (hw_rbd.flags & RBD_FLAG_VLAN_TAG))
 		maxsize = bgep->chipid.ethmax_size + ETHERFCSL;
 	else
-#endif
 		/*
 		 * H/W will not strip the VLAN tag from incoming packet
 		 * now, as RECEIVE_MODE_KEEP_VLAN_TAG bit is set in
@@ -152,11 +151,9 @@ bge_receive_packet(bge_t *bgep, bge_rbd_t *hw_rbd_p, recv_ring_t *rrp)
 		goto refill;
 	}
 
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled && (hw_rbd.flags & RBD_FLAG_VLAN_TAG))
 		minsize = ETHERMIN + ETHERFCSL - VLAN_TAGSZ;
 	else
-#endif
 		minsize = ETHERMIN + ETHERFCSL;
 	if (len < minsize) {
 		/* bogus, drop the packet */
@@ -171,16 +168,11 @@ bge_receive_packet(bge_t *bgep, bge_rbd_t *hw_rbd_p, recv_ring_t *rrp)
 	 * sort of header.  This also has the side-effect of making
 	 * the packet *contents* 4-byte aligned, as required by NCA!
 	 */
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled && (hw_rbd.flags & RBD_FLAG_VLAN_TAG)) {
 		mp = allocb(BGE_HEADROOM + len + VLAN_TAGSZ, 0);
 	} else {
-#endif
-
 		mp = allocb(BGE_HEADROOM + len, 0);
-#ifdef BGE_IPMI_ASF
 	}
-#endif
 	if (mp == NULL) {
 		/* Nothing to do but drop the packet */
 		goto refill;
@@ -195,7 +187,6 @@ bge_receive_packet(bge_t *bgep, bge_rbd_t *hw_rbd_p, recv_ring_t *rrp)
 		bgep->bge_chip_state = BGE_CHIP_ERROR;
 		return (NULL);
 	}
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled && (hw_rbd.flags & RBD_FLAG_VLAN_TAG)) {
 		/*
 		 * As VLAN tag has been stripped from incoming packet in ASF
@@ -211,16 +202,13 @@ bge_receive_packet(bge_t *bgep, bge_rbd_t *hw_rbd_p, recv_ring_t *rrp)
 		    dp + 2 * ETHERADDRL + VLAN_TAGSZ,
 		    len - 2 * ETHERADDRL);
 	} else {
-#endif
 		mp->b_rptr = dp = mp->b_rptr + BGE_HEADROOM;
 		bcopy(DMA_VPTR(srbdp->pbuf), dp, len);
-#ifdef BGE_IPMI_ASF
 	}
 
 	if (bgep->asf_enabled && (hw_rbd.flags & RBD_FLAG_VLAN_TAG)) {
 		mp->b_wptr = dp + len + VLAN_TAGSZ - ETHERFCSL;
 	} else
-#endif
 		mp->b_wptr = dp + len - ETHERFCSL;
 
 	/*

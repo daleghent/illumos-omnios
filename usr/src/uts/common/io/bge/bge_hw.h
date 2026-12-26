@@ -27,6 +27,7 @@
 /*
  * Copyright (c) 2002, 2010, Oracle and/or its affiliates.
  * All rights reserved.
+ * Copyright 2026 RackTop Systems, Inc.
  */
 
 #ifndef _BGE_HW_H
@@ -2250,8 +2251,6 @@ typedef struct {
 } bge_statistics_reg_t;
 
 
-#ifdef BGE_IPMI_ASF
-
 /*
  * Device internal memory entries
  */
@@ -2331,7 +2330,6 @@ typedef struct {
 #define	RX_RISC_EVENT_REG			0x6810
 #define	RRER_ASF_EVENT				0x4000
 
-#endif /* BGE_IPMI_ASF */
 
 /* APE registers.  Accessible through BAR1 */
 #define	BGE_APE_GPIO_MSG		0x0008

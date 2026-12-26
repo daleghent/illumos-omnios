@@ -28,6 +28,7 @@
  * Copyright (c) 2002, 2010, Oracle and/or its affiliates.
  * All rights reserved.
  * Copyright 2016 Nexenta Systems, Inc.  All rights reserved.
+ * Copyright 2020-2026 RackTop Systems, Inc.
  */
 
 #include "bge_impl.h"
@@ -343,11 +344,7 @@ bge_reinit_rings(bge_t *bgep)
  *	bge_reset() -- reset h/w & rings to initial state
  */
 static int
-#ifdef BGE_IPMI_ASF
 bge_reset(bge_t *bgep, uint_t asf_mode)
-#else
-bge_reset(bge_t *bgep)
-#endif
 {
 	uint32_t	ring;
 	int retval;
@@ -370,11 +367,7 @@ bge_reset(bge_t *bgep)
 	for (ring = 0; ring < BGE_SEND_RINGS_MAX; ++ring)
 		mutex_enter(bgep->send[ring].tc_lock);
 
-#ifdef BGE_IPMI_ASF
 	retval = bge_chip_reset(bgep, B_TRUE, asf_mode);
-#else
-	retval = bge_chip_reset(bgep, B_TRUE);
-#endif
 	bge_reinit_rings(bgep);
 
 	/*
@@ -404,15 +397,11 @@ bge_stop(bge_t *bgep)
 
 	ASSERT(mutex_owned(bgep->genlock));
 
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled) {
 		bgep->asf_pseudostop = B_TRUE;
 	} else {
-#endif
 		bge_chip_stop(bgep, B_FALSE);
-#ifdef BGE_IPMI_ASF
 	}
-#endif
 
 	BGE_DEBUG(("bge_stop($%p) done", (void *)bgep));
 }
@@ -447,17 +436,12 @@ bge_restart(bge_t *bgep, boolean_t reset_phys)
 	int retval = DDI_SUCCESS;
 	ASSERT(mutex_owned(bgep->genlock));
 
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled) {
 		if (bge_reset(bgep, ASF_MODE_POST_INIT) != DDI_SUCCESS)
 			retval = DDI_FAILURE;
 	} else
 		if (bge_reset(bgep, ASF_MODE_NONE) != DDI_SUCCESS)
 			retval = DDI_FAILURE;
-#else
-	if (bge_reset(bgep) != DDI_SUCCESS)
-		retval = DDI_FAILURE;
-#endif
 	if (bgep->bge_mac_state == BGE_MAC_STARTED) {
 		if (bge_start(bgep, reset_phys) != DDI_SUCCESS)
 			retval = DDI_FAILURE;
@@ -505,9 +489,7 @@ bge_m_stop(void *arg)
 	/*
 	 * Free the possible tx buffers allocated in tx process.
 	 */
-#ifdef BGE_IPMI_ASF
 	if (!bgep->asf_pseudostop)
-#endif
 	{
 		rw_enter(bgep->errlock, RW_WRITER);
 		for (ring = 0; ring < bgep->chipid.tx_rings; ++ring) {
@@ -546,7 +528,6 @@ bge_m_start(void *arg)
 		mutex_exit(bgep->genlock);
 		return (EIO);
 	}
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled) {
 		if ((bgep->asf_status == ASF_STAT_RUN) &&
 		    (bgep->asf_pseudostop)) {
@@ -561,9 +542,6 @@ bge_m_start(void *arg)
 		}
 	}
 	if (bge_reset(bgep, ASF_MODE_INIT) != DDI_SUCCESS) {
-#else
-	if (bge_reset(bgep) != DDI_SUCCESS) {
-#endif
 		(void) bge_check_acc_handle(bgep, bgep->cfg_handle);
 		(void) bge_check_acc_handle(bgep, bgep->io_handle);
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
@@ -591,7 +569,6 @@ bge_m_start(void *arg)
 		mutex_exit(bgep->genlock);
 		return (EIO);
 	}
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled) {
 		if (bgep->asf_status != ASF_STAT_RUN) {
 			/* start ASF heart beat */
@@ -601,7 +578,6 @@ bge_m_start(void *arg)
 			bgep->asf_status = ASF_STAT_RUN;
 		}
 	}
-#endif
 	mutex_exit(bgep->genlock);
 
 	return (0);
@@ -629,18 +605,13 @@ bge_unicst_set(void *arg, const uint8_t *macaddr, int slot)
 		return (EIO);
 	}
 	ethaddr_copy(macaddr, bgep->curr_addr[slot].addr);
-#ifdef BGE_IPMI_ASF
 	if (bge_chip_sync(bgep, B_FALSE) == DDI_FAILURE) {
-#else
-	if (bge_chip_sync(bgep) == DDI_FAILURE) {
-#endif
 		(void) bge_check_acc_handle(bgep, bgep->cfg_handle);
 		(void) bge_check_acc_handle(bgep, bgep->io_handle);
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
 		mutex_exit(bgep->genlock);
 		return (EIO);
 	}
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled) {
 		/*
 		 * The above bge_chip_sync() function wrote the ethernet MAC
@@ -681,7 +652,6 @@ bge_unicst_set(void *arg, const uint8_t *macaddr, int slot)
 			bgep->asf_status = ASF_STAT_RUN;
 		}
 	}
-#endif
 	BGE_DEBUG(("bge_unicst_set($%p) done", arg));
 	if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK) {
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
@@ -841,14 +811,12 @@ reprogram:
 			}
 			bgep->bge_dma_error = B_TRUE;
 			bgep->manual_reset = B_TRUE;
-#ifdef BGE_IPMI_ASF
 			/*
 			 * Do a real stop otherwise the changed MTU
 			 * will not get loaded.
 			 */
 			if (bgep->asf_enabled)
 				bgep->asf_pseudostop = B_FALSE;
-#endif
 			bge_chip_stop(bgep, B_TRUE);
 			bge_wake_factotum(bgep);
 			err = 0;
@@ -1335,11 +1303,7 @@ bge_m_multicst(void *arg, boolean_t add, const uint8_t *mca)
 	if (add) {
 		if ((*refp)++ == 0) {
 			bgep->mcast_hash[word] |= bit;
-#ifdef BGE_IPMI_ASF
 			if (bge_chip_sync(bgep, B_TRUE) == DDI_FAILURE) {
-#else
-			if (bge_chip_sync(bgep) == DDI_FAILURE) {
-#endif
 				(void) bge_check_acc_handle(bgep,
 				    bgep->cfg_handle);
 				(void) bge_check_acc_handle(bgep,
@@ -1353,11 +1317,7 @@ bge_m_multicst(void *arg, boolean_t add, const uint8_t *mca)
 	} else {
 		if (--(*refp) == 0) {
 			bgep->mcast_hash[word] &= ~bit;
-#ifdef BGE_IPMI_ASF
 			if (bge_chip_sync(bgep, B_TRUE) == DDI_FAILURE) {
-#else
-			if (bge_chip_sync(bgep) == DDI_FAILURE) {
-#endif
 				(void) bge_check_acc_handle(bgep,
 				    bgep->cfg_handle);
 				(void) bge_check_acc_handle(bgep,
@@ -1409,11 +1369,7 @@ bge_m_promisc(void *arg, boolean_t on)
 		return (EIO);
 	}
 	bgep->promisc = on;
-#ifdef BGE_IPMI_ASF
 	if (bge_chip_sync(bgep, B_TRUE) == DDI_FAILURE) {
-#else
-	if (bge_chip_sync(bgep) == DDI_FAILURE) {
-#endif
 		(void) bge_check_acc_handle(bgep, bgep->cfg_handle);
 		(void) bge_check_acc_handle(bgep, bgep->io_handle);
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
@@ -3251,11 +3207,7 @@ bge_fm_fini(bge_t *bgep)
 }
 
 static void
-#ifdef BGE_IPMI_ASF
 bge_unattach(bge_t *bgep, uint_t asf_mode)
-#else
-bge_unattach(bge_t *bgep)
-#endif
 {
 	BGE_TRACE(("bge_unattach($%p)",
 		(void *)bgep));
@@ -3280,14 +3232,9 @@ bge_unattach(bge_t *bgep)
 		bge_phys_reset(bgep);
 	if (bgep->progress & PROGRESS_HWINT) {
 		mutex_enter(bgep->genlock);
-#ifdef BGE_IPMI_ASF
 		if (bge_chip_reset(bgep, B_FALSE, asf_mode) != DDI_SUCCESS)
-#else
-		if (bge_chip_reset(bgep, B_FALSE) != DDI_SUCCESS)
-#endif
 			ddi_fm_service_impact(bgep->devinfo,
 			    DDI_SERVICE_UNAFFECTED);
-#ifdef BGE_IPMI_ASF
 		if (bgep->asf_enabled) {
 			/*
 			 * This register has been overlaid. We restore its
@@ -3296,7 +3243,6 @@ bge_unattach(bge_t *bgep)
 			bge_nic_put32(bgep, BGE_NIC_DATA_SIG_ADDR,
 			    BGE_NIC_DATA_SIG);
 		}
-#endif
 		if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK)
 			ddi_fm_service_impact(bgep->devinfo,
 			    DDI_SERVICE_UNAFFECTED);
@@ -3353,14 +3299,12 @@ bge_resume(dev_info_t *devinfo)
 	if (bgep->devinfo != devinfo)
 		return (DDI_FAILURE);
 
-#ifdef BGE_IPMI_ASF
 	/*
 	 * Power management hasn't been supported in BGE now. If you
 	 * want to implement it, please add the ASF/IPMI related
 	 * code here.
 	 */
 
-#endif
 
 	/*
 	 * Read chip ID & set up config space command register(s)
@@ -3631,14 +3575,12 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 	uint_t numProps;
 	uint32_t regval;
 	uint32_t pci_state_reg;
-#ifdef BGE_IPMI_ASF
 	uint32_t mhcrValue;
 #ifdef __sparc
 	uint16_t value16;
 #endif
 #ifdef BGE_NETCONSOLE
 	int retval;
-#endif
 #endif
 
 	instance = ddi_get_instance(devinfo);
@@ -3740,7 +3682,6 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 		bge_ape_lock_init(bgep);
 	}
 
-#ifdef BGE_IPMI_ASF
 #ifdef __sparc
 	/*
 	 * We need to determine the type of chipset for accessing some configure
@@ -3783,7 +3724,6 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 		bgep->asf_wordswapped = B_FALSE;
 	}
 	bge_asf_get_config(bgep);
-#endif
 	if (err != DDI_SUCCESS) {
 		bge_problem(bgep, "pci_config_setup() failed");
 		goto attach_fail;
@@ -3795,14 +3735,12 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 		goto attach_fail;
 	}
 
-#ifdef BGE_IPMI_ASF
 	if (DEVICE_5721_SERIES_CHIPSETS(bgep) ||
 	    DEVICE_5714_SERIES_CHIPSETS(bgep)) {
 		bgep->asf_newhandshake = B_TRUE;
 	} else {
 		bgep->asf_newhandshake = B_FALSE;
 	}
-#endif
 
 	/*
 	 * Update those parts of the chip ID derived from volatile
@@ -3996,14 +3934,10 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 	 * Reset chip & rings to initial state; also reset address
 	 * filtering, promiscuity, loopback mode.
 	 */
-#ifdef BGE_IPMI_ASF
 #ifdef BGE_NETCONSOLE
 	if (bge_reset(bgep, ASF_MODE_INIT) != DDI_SUCCESS) {
 #else
 	if (bge_reset(bgep, ASF_MODE_SHUTDOWN) != DDI_SUCCESS) {
-#endif
-#else
-	if (bge_reset(bgep) != DDI_SUCCESS) {
 #endif
 		(void) bge_check_acc_handle(bgep, bgep->cfg_handle);
 		(void) bge_check_acc_handle(bgep, bgep->io_handle);
@@ -4012,11 +3946,9 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 		goto attach_fail;
 	}
 
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled) {
 		bgep->asf_status = ASF_STAT_RUN_INIT;
 	}
-#endif
 
 	bzero(bgep->mcast_hash, sizeof (bgep->mcast_hash));
 	bzero(bgep->mcast_refs, sizeof (bgep->mcast_refs));
@@ -4099,7 +4031,6 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 
 	bgep->progress |= PROGRESS_READY;
 	ASSERT(bgep->bge_guard == BGE_GUARD);
-#ifdef BGE_IPMI_ASF
 #ifdef BGE_NETCONSOLE
 	if (bgep->asf_enabled) {
 		mutex_enter(bgep->genlock);
@@ -4109,18 +4040,13 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 			goto attach_fail;
 	}
 #endif
-#endif
 
 	ddi_report_dev(devinfo);
 
 	return (DDI_SUCCESS);
 
 attach_fail:
-#ifdef BGE_IPMI_ASF
 	bge_unattach(bgep, ASF_MODE_SHUTDOWN);
-#else
-	bge_unattach(bgep);
-#endif
 	return (DDI_FAILURE);
 }
 
@@ -4134,13 +4060,11 @@ bge_suspend(bge_t *bgep)
 	 * Stop processing and idle (powerdown) the PHY ...
 	 */
 	mutex_enter(bgep->genlock);
-#ifdef BGE_IPMI_ASF
 	/*
 	 * Power management hasn't been supported in BGE now. If you
 	 * want to implement it, please add the ASF/IPMI related
 	 * code here.
 	 */
-#endif
 	bge_stop(bgep);
 	if (bge_phys_idle(bgep) != DDI_SUCCESS) {
 		(void) bge_check_acc_handle(bgep, bgep->io_handle);
@@ -4200,10 +4124,8 @@ static int
 bge_detach(dev_info_t *devinfo, ddi_detach_cmd_t cmd)
 {
 	bge_t *bgep;
-#ifdef BGE_IPMI_ASF
 	uint_t asf_mode;
 	asf_mode = ASF_MODE_NONE;
-#endif
 
 	BGE_GTRACE(("bge_detach($%p, %d)", (void *)devinfo, cmd));
 
@@ -4220,7 +4142,6 @@ bge_detach(dev_info_t *devinfo, ddi_detach_cmd_t cmd)
 		break;
 	}
 
-#ifdef BGE_IPMI_ASF
 	mutex_enter(bgep->genlock);
 	if (bgep->asf_enabled && ((bgep->asf_status == ASF_STAT_RUN) ||
 	    (bgep->asf_status == ASF_STAT_RUN_INIT))) {
@@ -4249,7 +4170,6 @@ bge_detach(dev_info_t *devinfo, ddi_detach_cmd_t cmd)
 			    DDI_SERVICE_UNAFFECTED);
 	}
 	mutex_exit(bgep->genlock);
-#endif
 
 	/*
 	 * Unregister from the GLD subsystem.  This can fail, in
@@ -4263,11 +4183,7 @@ bge_detach(dev_info_t *devinfo, ddi_detach_cmd_t cmd)
 	/*
 	 * All activity stopped, so we can clean up & exit
 	 */
-#ifdef BGE_IPMI_ASF
 	bge_unattach(bgep, asf_mode);
-#else
-	bge_unattach(bgep);
-#endif
 	return (DDI_SUCCESS);
 }
 
@@ -4520,11 +4436,7 @@ bge_reprogram(bge_t *bgep)
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
 		status = IOC_INVAL;
 	}
-#ifdef BGE_IPMI_ASF
 	if (bge_chip_sync(bgep, B_TRUE) == DDI_FAILURE) {
-#else
-	if (bge_chip_sync(bgep) == DDI_FAILURE) {
-#endif
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
 		status = IOC_INVAL;
 	}

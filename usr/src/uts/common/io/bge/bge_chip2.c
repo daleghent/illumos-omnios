@@ -28,6 +28,7 @@
  * Copyright (c) 2002, 2010, Oracle and/or its affiliates.
  * All rights reserved.
  * Copyright 2016 Nexenta Systems, Inc.  All rights reserved.
+ * Copyright 2026 RackTop Systems, Inc.
  */
 
 #include "bge_impl.h"
@@ -469,9 +470,7 @@ bge_chip_cfg_init(bge_t *bgep, chip_id_t *cidp, boolean_t enable_dma)
 #endif	/* _BIG_ENDIAN */
 	pci_config_put32(handle, PCI_CONF_BGE_MHCR, mhcr);
 
-#ifdef BGE_IPMI_ASF
 	bgep->asf_wordswapped = B_FALSE;
-#endif
 
 	pci_state = (PCISTATE_EXT_ROM_ENABLE | PCISTATE_EXT_ROM_RETRY);
 	/* allow reads and writes to the APE register and memory space */
@@ -854,7 +853,7 @@ bge_nic_get32(bge_t *bgep, bge_regno_t addr)
 {
 	uint32_t data;
 
-#if defined(BGE_IPMI_ASF) && !defined(__sparc)
+#ifndef __sparc
 	if (bgep->asf_enabled && !bgep->asf_wordswapped) {
 		/* workaround for word swap error */
 		if (addr & 4)
@@ -886,7 +885,7 @@ bge_nic_put32(bge_t *bgep, bge_regno_t addr, uint32_t data)
 	BGE_TRACE(("bge_nic_put32($%p, 0x%lx, 0x%08x)",
 	    (void *)bgep, addr, data));
 
-#if defined(BGE_IPMI_ASF) && !defined(__sparc)
+#ifndef __sparc
 	if (bgep->asf_enabled && !bgep->asf_wordswapped) {
 		/* workaround for word swap error */
 		if (addr & 4)
@@ -3283,11 +3282,9 @@ bge_chip_disable_engine(bge_t *bgep, bge_regno_t regno, uint32_t morebits)
 		/*
 		 * For Schumacher's bugfix CR6490108
 		 */
-#ifdef BGE_IPMI_ASF
 #ifdef BGE_NETCONSOLE
 		if (bgep->asf_enabled)
 			return (B_TRUE);
-#endif
 #endif
 		/*
 		 * Not quite like the others; it doesn't
@@ -3343,11 +3340,9 @@ bge_chip_enable_engine(bge_t *bgep, bge_regno_t regno, uint32_t morebits)
 
 	switch (regno) {
 	case FTQ_RESET_REG:
-#ifdef BGE_IPMI_ASF
 #ifdef BGE_NETCONSOLE
 		if (bgep->asf_enabled)
 			return (B_TRUE);
-#endif
 #endif
 		/*
 		 * Not quite like the others; it doesn't
@@ -3455,11 +3450,7 @@ bge_sync_mac_modes(bge_t *bgep)
  * the current loopback mode ...
  */
 int
-#ifdef BGE_IPMI_ASF
 bge_chip_sync(bge_t *bgep, boolean_t asf_keeplive)
-#else
-bge_chip_sync(bge_t *bgep)
-#endif
 {
 	void (*opfn)(bge_t *bgep, bge_regno_t reg, uint32_t bits);
 	boolean_t promisc;
@@ -3496,7 +3487,6 @@ bge_chip_sync(bge_t *bgep)
 	 * can be patched to re-enable the old behaviour ...
 	 */
 	if (bge_stop_start_on_sync) {
-#ifdef BGE_IPMI_ASF
 		if (!bgep->asf_enabled) {
 			if (!bge_chip_disable_engine(bgep,
 			    RECEIVE_MAC_MODE_REG, RECEIVE_MODE_KEEP_VLAN_TAG))
@@ -3506,11 +3496,6 @@ bge_chip_sync(bge_t *bgep)
 			    RECEIVE_MAC_MODE_REG, 0))
 				retval = DDI_FAILURE;
 		}
-#else
-		if (!bge_chip_disable_engine(bgep, RECEIVE_MAC_MODE_REG,
-		    RECEIVE_MODE_KEEP_VLAN_TAG))
-			retval = DDI_FAILURE;
-#endif
 		if (!bge_chip_disable_engine(bgep, TRANSMIT_MAC_MODE_REG, 0))
 			retval = DDI_FAILURE;
 		if (!bge_chip_reset_engine(bgep, RECEIVE_MAC_MODE_REG))
@@ -3527,9 +3512,7 @@ bge_chip_sync(bge_t *bgep)
 		bge_reg_put32(bgep, MAC_HASH_REG(i),
 			bgep->mcast_hash[i] | fill);
 
-#ifdef BGE_IPMI_ASF
 	if (!bgep->asf_enabled || !asf_keeplive) {
-#endif
 		/*
 		 * Transform the MAC address(es) from host to chip format, then
 		 * reprogram the transmit random backoff seed and the unicast
@@ -3548,9 +3531,7 @@ bge_chip_sync(bge_t *bgep)
 			    "setting MAC address %012llx",
 			    (void *)bgep, macaddr));
 		}
-#ifdef BGE_IPMI_ASF
 	}
-#endif
 	/*
 	 * Set random seed of backoff interval
 	 *   - Writing zero means no backoff interval
@@ -3577,7 +3558,6 @@ bge_chip_sync(bge_t *bgep)
 	if (bgep->bge_chip_state == BGE_CHIP_RUNNING) {
 		if (!bge_chip_enable_engine(bgep, TRANSMIT_MAC_MODE_REG, 0))
 			retval = DDI_FAILURE;
-#ifdef BGE_IPMI_ASF
 		if (!bgep->asf_enabled) {
 			if (!bge_chip_enable_engine(bgep,
 			    RECEIVE_MAC_MODE_REG, RECEIVE_MODE_KEEP_VLAN_TAG))
@@ -3587,11 +3567,6 @@ bge_chip_sync(bge_t *bgep)
 			    RECEIVE_MAC_MODE_REG, 0))
 				retval = DDI_FAILURE;
 		}
-#else
-		if (!bge_chip_enable_engine(bgep, RECEIVE_MAC_MODE_REG,
-		    RECEIVE_MODE_KEEP_VLAN_TAG))
-			retval = DDI_FAILURE;
-#endif
 	}
 	return (retval);
 }
@@ -3779,14 +3754,10 @@ bge_poll_firmware(bge_t *bgep)
 			if (i == 0 && DEVICE_5704_SERIES_CHIPSETS(bgep))
 				drv_usecwait(100000);
 			mac = bge_reg_get64(bgep, MAC_ADDRESS_REG(0));
-#ifdef BGE_IPMI_ASF
 			if (!bgep->asf_enabled) {
-#endif
 				if (gen != ~T3_MAGIC_NUMBER)
 					continue;
-#ifdef BGE_IPMI_ASF
 			}
-#endif
 			if (mac != 0ULL)
 				break;
 			if (bgep->bge_chip_state != BGE_CHIP_INITIAL)
@@ -3810,11 +3781,7 @@ bge_poll_firmware(bge_t *bgep)
 #define	MAX_TRY_NVMEM_ACQUIRE	10000
 
 int
-#ifdef BGE_IPMI_ASF
 bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
-#else
-bge_chip_reset(bge_t *bgep, boolean_t enable_dma)
-#endif
 {
 	chip_id_t chipid;
 	uint64_t mac;
@@ -3824,9 +3791,7 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma)
 	uint32_t mhcr;
 	uint32_t sx0;
 	uint32_t i, tries;
-#ifdef BGE_IPMI_ASF
 	uint32_t mailbox;
-#endif
 	int retval = DDI_SUCCESS;
 
 	BGE_TRACE(("bge_chip_reset($%p, %d)",
@@ -3864,7 +3829,6 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma)
 	            MHCR_MASK_PCI_INT_OUTPUT |
 	            MHCR_CLEAR_INTERRUPT_INTA;
 
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled) {
 		mhcr = mhcr_base;
 #ifdef _BIG_ENDIAN
@@ -3883,7 +3847,6 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma)
 			bge_asf_pre_reset_operations(bgep, BGE_SHUTDOWN_RESET);
 		}
 	}
-#endif
 
 	/*
 	 * Adapted from Broadcom document 570X-PG102-R, pp 102-116.
@@ -3906,10 +3869,8 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma)
 #endif
 	pci_config_put32(bgep->cfg_handle, PCI_CONF_BGE_MHCR, mhcr);
 
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled)
 		bgep->asf_wordswapped = B_FALSE;
-#endif
 	/*
 	 * NVRAM Corruption Workaround
 	 */
@@ -3922,14 +3883,10 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma)
 
 	bge_ape_lock(bgep, BGE_APE_LOCK_GRC);
 
-#ifdef BGE_IPMI_ASF
 	if (!bgep->asf_enabled) {
-#endif
 		magic = (uint64_t)T3_MAGIC_NUMBER << 32;
 		bge_nic_put64(bgep, NIC_MEM_GENCOMM, magic);
-#ifdef BGE_IPMI_ASF
 	}
-#endif
 
 	if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
 	    DEVICE_5725_SERIES_CHIPSETS(bgep) ||
@@ -3996,13 +3953,10 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma)
 #ifdef _BIG_ENDIAN
 	tmp |= (MODE_WORD_SWAP_NONFRAME | MODE_BYTE_SWAP_NONFRAME);
 #endif
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled)
 		tmp |= MODE_HOST_STACK_UP;
-#endif
 	bge_reg_put32(bgep, MODE_CONTROL_REG, tmp);
 
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled) {
 #ifdef __sparc
 		bge_reg_put32(bgep, MEMORY_ARBITER_MODE_REG,
@@ -4051,7 +4005,6 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma)
 		}
 #endif
 	}
-#endif
 
 	bge_ape_unlock(bgep, BGE_APE_LOCK_GRC);
 
@@ -4157,7 +4110,6 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma)
 		}
 	}
 
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled && bgep->asf_newhandshake) {
 		if (asf_mode != ASF_MODE_NONE) {
 			if ((asf_mode == ASF_MODE_INIT) ||
@@ -4171,7 +4123,6 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma)
 			}
 		}
 	}
-#endif
 
 	/*
 	 * Record the new state
@@ -4470,11 +4421,7 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	 * Step 48: configure the random backoff seed
 	 * Step 96: set up multicast filters
 	 */
-#ifdef BGE_IPMI_ASF
 	if (bge_chip_sync(bgep, B_FALSE) == DDI_FAILURE)
-#else
-	if (bge_chip_sync(bgep) == DDI_FAILURE)
-#endif
 		retval = DDI_FAILURE;
 
 	/*
@@ -4740,7 +4687,6 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 
 	drv_usecwait(100);
 
-#ifdef BGE_IPMI_ASF
 	if (!bgep->asf_enabled) {
 		if (!bge_chip_enable_engine(bgep, RECEIVE_MAC_MODE_REG,
 		    RECEIVE_MODE_KEEP_VLAN_TAG))
@@ -4749,11 +4695,6 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 		if (!bge_chip_enable_engine(bgep, RECEIVE_MAC_MODE_REG, 0))
 			retval = DDI_FAILURE;
 	}
-#else
-	if (!bge_chip_enable_engine(bgep, RECEIVE_MAC_MODE_REG,
-	    RECEIVE_MODE_KEEP_VLAN_TAG))
-		retval = DDI_FAILURE;
-#endif
 
 	drv_usecwait(100);
 
@@ -4828,7 +4769,6 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	bge_reg_set32(bgep, ETHERNET_MAC_EVENT_ENABLE_REG,
 	    ETHERNET_EVENT_LINK_INT |
 	    ETHERNET_STATUS_PCS_ERROR_INT);
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled) {
 		bge_reg_set32(bgep, MODE_CONTROL_REG,
 		    MODE_INT_ON_FLOW_ATTN |
@@ -4836,14 +4776,11 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 		    MODE_HOST_STACK_UP|
 		    MODE_INT_ON_MAC_ATTN);
 	} else {
-#endif
 		bge_reg_set32(bgep, MODE_CONTROL_REG,
 		    MODE_INT_ON_FLOW_ATTN |
 		    MODE_INT_ON_DMA_ATTN |
 		    MODE_INT_ON_MAC_ATTN);
-#ifdef BGE_IPMI_ASF
 	}
-#endif
 
 	if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
 	    DEVICE_5725_SERIES_CHIPSETS(bgep) ||
@@ -5180,7 +5117,6 @@ bge_intr(caddr_t arg1, caddr_t arg2)
 
 chip_stop:
 
-#ifdef BGE_IPMI_ASF
 	if (bgep->asf_enabled && bgep->asf_status == ASF_STAT_RUN) {
 		/*
 		 * We must stop ASF heart beat before
@@ -5195,7 +5131,6 @@ chip_stop:
 		bge_asf_pre_reset_operations(bgep, BGE_INIT_RESET);
 		(void) bge_check_acc_handle(bgep, bgep->cfg_handle);
 	}
-#endif
 	bge_chip_stop(bgep, B_TRUE);
 	(void) bge_check_acc_handle(bgep, bgep->io_handle);
 	mutex_exit(bgep->genlock);
@@ -5355,7 +5290,6 @@ bge_chip_factotum(caddr_t arg)
 				error = B_TRUE;
 			}
 			if (error == B_FALSE) {
-#ifdef BGE_IPMI_ASF
 				if (bgep->asf_enabled &&
 				    bgep->asf_status != ASF_STAT_RUN) {
 					bgep->asf_timeout_id = timeout(
@@ -5364,7 +5298,6 @@ bge_chip_factotum(caddr_t arg)
 					    BGE_ASF_HEARTBEAT_INTERVAL));
 					bgep->asf_status = ASF_STAT_RUN;
 				}
-#endif
 				if (!bgep->manual_reset) {
 					ddi_fm_service_impact(bgep->devinfo,
 					    DDI_SERVICE_RESTORED);
@@ -5383,7 +5316,6 @@ bge_chip_factotum(caddr_t arg)
 	 * this point so have to wait until the next time the factotum runs.
 	 */
 	if (error && !bgep->bge_intr_running) {
-#ifdef BGE_IPMI_ASF
 		if (bgep->asf_enabled && (bgep->asf_status == ASF_STAT_RUN)) {
 			/*
 			 * We must stop ASF heart beat before bge_chip_stop(),
@@ -5397,7 +5329,6 @@ bge_chip_factotum(caddr_t arg)
 			bge_asf_pre_reset_operations(bgep, BGE_INIT_RESET);
 			(void) bge_check_acc_handle(bgep, bgep->cfg_handle);
 		}
-#endif
 		bge_chip_stop(bgep, B_TRUE);
 		(void) bge_check_acc_handle(bgep, bgep->io_handle);
 	}
@@ -6249,7 +6180,6 @@ bge_chip_blank(void *arg, time_t ticks, uint_t count, int flag)
 	mutex_exit(bgep->genlock);
 }
 
-#ifdef BGE_IPMI_ASF
 
 uint32_t
 bge_nic_read32(bge_t *bgep, bge_regno_t addr)
@@ -6462,5 +6392,3 @@ bge_asf_post_reset_new_mode(bge_t *bgep, uint32_t mode)
 	if (mode == BGE_SHUTDOWN_RESET)
 		bge_ape_driver_state_change(bgep, mode);
 }
-
-#endif /* BGE_IPMI_ASF */

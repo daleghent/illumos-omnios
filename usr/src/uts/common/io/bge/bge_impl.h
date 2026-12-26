@@ -27,6 +27,7 @@
 /*
  * Copyright (c) 2002, 2010, Oracle and/or its affiliates.
  * All rights reserved.
+ * Copyright 2026 RackTop Systems, Inc.
  */
 
 #ifndef _BGE_IMPL_H
@@ -940,7 +941,6 @@ typedef struct bge {
 	 */
 	bge_recv_rule_t	recv_rules[RECV_RULES_NUM_MAX];
 
-#ifdef BGE_IPMI_ASF
 	boolean_t		asf_enabled;
 	boolean_t		asf_wordswapped;
 	boolean_t		asf_newhandshake;
@@ -948,7 +948,6 @@ typedef struct bge {
 
 	uint32_t		asf_status;
 	timeout_id_t		asf_timeout_id;
-#endif
 	uint32_t		param_en_pause:1,
 				param_en_asym_pause:1,
 				param_en_1000hdx:1,
@@ -1202,7 +1201,6 @@ void bge_chip_stop(bge_t *bgep, boolean_t fault);
 #ifndef __sparc
 void bge_chip_stop_nonblocking(bge_t *bgep);
 #endif
-#ifdef BGE_IPMI_ASF
 void bge_nic_put32(bge_t *bgep, bge_regno_t addr, uint32_t data);
 uint32_t bge_nic_read32(bge_t *bgep, bge_regno_t addr);
 void bge_ind_put32(bge_t *bgep, bge_regno_t regno, uint32_t val);
@@ -1216,10 +1214,6 @@ void bge_asf_post_reset_old_mode(bge_t *bgep, uint32_t mode);
 void bge_asf_post_reset_new_mode(bge_t *bgep, uint32_t mode);
 int bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode);
 int bge_chip_sync(bge_t *bgep, boolean_t asf_keeplive);
-#else
-int bge_chip_reset(bge_t *bgep, boolean_t enable_dma);
-int bge_chip_sync(bge_t *bgep);
-#endif
 void bge_chip_blank(void *arg, time_t ticks, uint_t count, int flag);
 extern mblk_t *bge_poll_ring(void *, int);
 uint_t bge_chip_factotum(caddr_t arg);
