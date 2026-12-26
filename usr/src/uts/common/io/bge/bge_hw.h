@@ -243,6 +243,10 @@ extern "C" {
 		((bgep->chipid.device == DEVICE_ID_5906) ||\
 		(bgep->chipid.device == DEVICE_ID_5906M))
 
+#define	BGE_FAST_ONLY(bgep)	\
+	(DEVICE_5906_SERIES_CHIPSETS(bgep) ||	\
+	(bgep)->chipid.device == DEVICE_ID_5702fe)
+
 /*
  * Even though the hardware register calls this the 57785 family, all of the
  * BSDs call this the 57765 series, so we call it that way to make it more

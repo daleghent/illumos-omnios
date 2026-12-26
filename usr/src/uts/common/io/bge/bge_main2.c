@@ -740,7 +740,7 @@ bge_m_setprop(void *barg, const char *pr_name, mac_prop_id_t pr_num,
 		mutex_exit(bgep->genlock);
 		return (ENOTSUP);
 	}
-	if (DEVICE_5906_SERIES_CHIPSETS(bgep) &&
+	if (BGE_FAST_ONLY(bgep) &&
 	    ((pr_num == MAC_PROP_EN_1000FDX_CAP) ||
 	    (pr_num == MAC_PROP_EN_1000HDX_CAP))) {
 		mutex_exit(bgep->genlock);
@@ -1048,7 +1048,9 @@ bge_m_propinfo(void *barg, const char *pr_name, mac_prop_id_t pr_num,
 
 	case MAC_PROP_EN_1000FDX_CAP:
 	case MAC_PROP_EN_1000HDX_CAP:
-		if (DEVICE_5906_SERIES_CHIPSETS(bgep) ||
+		if (BGE_FAST_ONLY(bgep))
+			mac_prop_info_set_perm(prh, MAC_PROP_PERM_READ);
+		if (BGE_FAST_ONLY(bgep) ||
 		    (pr_num == MAC_PROP_EN_1000HDX_CAP &&
 		    (bgep->chipid.flags & CHIP_FLAG_NO_1000HDX_ADV)))
 			mac_prop_info_set_default_uint8(prh, 0);
@@ -1995,8 +1997,7 @@ static boolean_t
 bge_loop_mode_ok(bge_t *bgep, uint32_t mode)
 {
 	boolean_t serdes = (bgep->chipid.flags & CHIP_FLAG_SERDES) != 0;
-	boolean_t fast_only = DEVICE_5906_SERIES_CHIPSETS(bgep) ||
-	    bgep->chipid.device == DEVICE_ID_5702fe;
+	boolean_t fast_only = BGE_FAST_ONLY(bgep);
 
 	switch (mode) {
 	case BGE_LOOP_NONE:

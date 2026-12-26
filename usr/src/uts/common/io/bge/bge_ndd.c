@@ -95,9 +95,9 @@ bge_nd_param_init(bge_t *bgep)
 	 * or the default value otherwise.
 	 */
 	BGE_INIT_PROP("adv_autoneg_cap", param_adv_autoneg, 1);
-	if (DEVICE_5906_SERIES_CHIPSETS(bgep)) {
-		BGE_INIT_PROP("adv_1000fdx_cap", param_adv_1000fdx, 0);
-		BGE_INIT_PROP("adv_1000hdx_cap", param_adv_1000hdx, 0);
+	if (BGE_FAST_ONLY(bgep)) {
+		bgep->param_adv_1000fdx = 0;
+		bgep->param_adv_1000hdx = 0;
 	} else {
 		BGE_INIT_PROP("adv_1000fdx_cap", param_adv_1000fdx, 1);
 		BGE_INIT_PROP("adv_1000hdx_cap", param_adv_1000hdx,
@@ -207,6 +207,8 @@ bge_nd_init(bge_t *bgep)
 
 		switch (speed) {
 		case 1000:
+			if (BGE_FAST_ONLY(bgep))
+				break;
 			bgep->param_adv_autoneg = 1;
 			bgep->param_adv_1000fdx = 1;
 			bgep->param_adv_1000hdx = 1;
@@ -246,7 +248,7 @@ bge_nd_init(bge_t *bgep)
 	 * these properties will override all other settings and *disable*
 	 * autonegotiation, so both should be specified if either one is.
 	 * Otherwise, the unspecified parameter will be set to a default
-	 * value (1000Mb/s, full-duplex).
+	 * value (highest supported speed, full-duplex).
 	 */
 	if (BGE_PROP_EXISTS(dip, speed_propname) ||
 	    BGE_PROP_EXISTS(dip, duplex_propname)) {
@@ -266,6 +268,8 @@ bge_nd_init(bge_t *bgep)
 		bge_log(bgep, "%s property is %d",
 		    duplex_propname, duplex);
 
+		if (BGE_FAST_ONLY(bgep) && speed != 10 && speed != 100)
+			speed = 100;
 		switch (speed) {
 		case 1000:
 		default:
@@ -306,6 +310,14 @@ bge_nd_init(bge_t *bgep)
 		}
 	}
 
+	/* Firmware properties can override the per-device defaults. */
+	if (BGE_FAST_ONLY(bgep)) {
+		bgep->param_adv_1000fdx = 0;
+		bgep->param_adv_1000hdx = 0;
+		if (!bgep->param_adv_100fdx && !bgep->param_adv_100hdx &&
+		    !bgep->param_adv_10fdx && !bgep->param_adv_10hdx)
+			bgep->param_adv_100fdx = 1;
+	}
 	bge_param_sync(bgep);
 
 	return (0);

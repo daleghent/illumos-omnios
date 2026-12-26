@@ -1010,14 +1010,16 @@ bge_update_copper(bge_t *bgep)
 			break;
 
 		case BGE_LOOP_INTERNAL_PHY:
-			bgep->param_link_speed = 1000;
-			adv_1000fdx = B_TRUE;
 			control = MII_CONTROL_LOOPBACK;
-			break;
-
+			/* FALLTHRU */
 		case BGE_LOOP_INTERNAL_MAC:
-			bgep->param_link_speed = 1000;
-			adv_1000fdx = B_TRUE;
+			if (BGE_FAST_ONLY(bgep)) {
+				bgep->param_link_speed = 100;
+				adv_100fdx = B_TRUE;
+			} else {
+				bgep->param_link_speed = 1000;
+				adv_1000fdx = B_TRUE;
+			}
 			break;
 		}
 	}
@@ -1035,11 +1037,15 @@ bge_update_copper(bge_t *bgep)
 
 	/*
 	 * We should have at least one technology capability set;
-	 * if not, we select a default of 1000Mb/s full-duplex
+	 * otherwise select full duplex at the highest supported speed.
 	 */
 	if (!adv_1000fdx && !adv_100fdx && !adv_10fdx &&
-	    !adv_1000hdx && !adv_100hdx && !adv_10hdx)
-		adv_1000fdx = B_TRUE;
+	    !adv_1000hdx && !adv_100hdx && !adv_10hdx) {
+		if (BGE_FAST_ONLY(bgep))
+			adv_100fdx = B_TRUE;
+		else
+			adv_1000fdx = B_TRUE;
+	}
 
 	/*
 	 * Now transform the adv_* variables into the proper settings
@@ -1948,7 +1954,7 @@ bge_phys_check(bge_t *bgep)
 			return (B_FALSE);
 		bgep->mac_lb_link = B_TRUE;
 		bgep->param_link_up = B_TRUE;
-		bgep->param_link_speed = 1000;
+		bgep->param_link_speed = BGE_FAST_ONLY(bgep) ? 100 : 1000;
 		bgep->param_link_duplex = LINK_DUPLEX_FULL;
 		bgep->link_state = LINK_STATE_UNKNOWN;
 		return (B_TRUE);

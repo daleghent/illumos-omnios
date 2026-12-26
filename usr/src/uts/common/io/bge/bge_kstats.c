@@ -1013,11 +1013,8 @@ bge_m_stat(void *arg, uint_t stat, uint64_t *val)
 		break;
 
 	case ETHER_STAT_CAP_1000FDX:
-		*val = 1;
-		break;
-
 	case ETHER_STAT_CAP_1000HDX:
-		*val = 1;
+		*val = !BGE_FAST_ONLY(bgep);
 		break;
 
 	case ETHER_STAT_CAP_100FDX:
