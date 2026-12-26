@@ -3170,7 +3170,15 @@ bge_chip_reset_engine(bge_t *bgep, bge_regno_t regno)
 		    DEVICE_5714_SERIES_CHIPSETS(bgep) ||
 		    DEVICE_5906_SERIES_CHIPSETS(bgep) ||
 		    DEVICE_57765_SERIES_CHIPSETS(bgep)) {
-			regval |= MISC_CONFIG_GPHY_POWERDOWN_OVERRIDE;
+			/*
+			 * The GPHY power-down override keeps the PHY powered
+			 * through the reset.  A chip with a CPMU manages the
+			 * PHY's power itself, so leave it clear there.
+			 */
+			if (DEVICE_HAS_CPMU(bgep))
+				regval &= ~MISC_CONFIG_GPHY_POWERDOWN_OVERRIDE;
+			else
+				regval |= MISC_CONFIG_GPHY_POWERDOWN_OVERRIDE;
 			if (bgep->chipid.pci_type == BGE_PCI_E) {
 				if (bgep->chipid.asic_rev ==
 				    MHCR_CHIP_REV_5751_A0 ||
@@ -4881,9 +4889,12 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	drv_usecwait(100);
 
 	/*
-	 * Step 91: disable auto-polling of PHY status
+	 * Step 91: disable auto-polling of PHY status.  On chips with a CPMU,
+	 * also run the MDIO clock at a constant 500 kHz: by default it is
+	 * derived from the core clock, which the CPMU can slow down.
 	 */
-	bge_reg_put32(bgep, MI_MODE_REG, MI_MODE_DEFAULT);
+	bge_reg_put32(bgep, MI_MODE_REG, DEVICE_HAS_CPMU(bgep) ?
+	    MI_MODE_500KHZ_CONST : MI_MODE_DEFAULT);
 
 	/*
 	 * Step 92: configure D0 power state (not required)

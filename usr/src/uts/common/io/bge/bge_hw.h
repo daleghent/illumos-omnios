@@ -261,6 +261,16 @@ extern "C" {
 		(bgep->chipid.device == DEVICE_ID_57795))
 
 /*
+ * Chips with a CPMU (central power management unit), which can slow the
+ * core clock and manages the PHY's power itself.
+ */
+#define	DEVICE_HAS_CPMU(bgep) \
+		(DEVICE_5717_SERIES_CHIPSETS(bgep) || \
+		DEVICE_5725_SERIES_CHIPSETS(bgep) || \
+		DEVICE_57765_SERIES_CHIPSETS(bgep) || \
+		DEVICE_5723_SERIES_CHIPSETS(bgep))
+
+/*
  * Second section:
  *	Offsets of important registers & definitions for bits therein
  */
@@ -935,6 +945,7 @@ extern "C" {
 #define	MI_MODE_AUTOPOLL		0x00000010
 #define	MI_MODE_POLL_SHORT_PREAMBLE	0x00000002
 #define	MI_MODE_DEFAULT			0x000c0000
+#define	MI_MODE_500KHZ_CONST		0x00008000
 
 #define	MI_AUTOPOLL_STATUS_REG		0x0458
 #define	MI_AUTOPOLL_ERROR		0x00000001
