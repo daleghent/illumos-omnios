@@ -154,21 +154,39 @@ bge_phydump(bge_t *bgep, uint16_t mii_status, uint16_t aux)
 
 #endif	/* BGE_DEBUGGING */
 
-static void
-bge_phy_toggle_auxctl_smdsp(bge_t *bgep,
-                            boolean_t enable)
+/*
+ * Open and close the PHY's DSP access window.  The window is a bit in
+ * a register that is read, changed and written back, and the DSP accesses
+ * between the two are a sequence too, so the APE PHY lock is taken when it
+ * opens and kept until it closes.  If it cannot be taken, or the register
+ * cannot be read, nothing is written and B_FALSE is returned, so that no
+ * sequence is run on a register that was read as all ones.
+ */
+static boolean_t
+bge_phy_dsp_begin(bge_t *bgep)
 {
 	uint16_t val;
 
-	val = bge_mii_get16(bgep, MII_AUX_CONTROL);
-
-	if (enable) {
-		val |= MII_AUX_CTRL_SMDSP_ENA;
-	} else {
-		val &= ~MII_AUX_CTRL_SMDSP_ENA;
+	if (bge_mii_hold(bgep) != 0)
+		return (B_FALSE);
+	if (bge_mii_get16_st(bgep, MII_AUX_CONTROL, &val) != 0) {
+		bge_mii_release(bgep);
+		return (B_FALSE);
 	}
+	bge_mii_put16(bgep, MII_AUX_CONTROL,
+	    (val | MII_AUX_CTRL_SMDSP_ENA | MII_AUX_CTRL_TX_6DB));
+	return (B_TRUE);
+}
 
-	bge_mii_put16(bgep, MII_AUX_CONTROL, (val | MII_AUX_CTRL_TX_6DB));
+static void
+bge_phy_dsp_end(bge_t *bgep)
+{
+	uint16_t val;
+
+	if (bge_mii_get16_st(bgep, MII_AUX_CONTROL, &val) == 0)
+		bge_mii_put16(bgep, MII_AUX_CONTROL,
+		    ((val & ~MII_AUX_CTRL_SMDSP_ENA) | MII_AUX_CTRL_TX_6DB));
+	bge_mii_release(bgep);
 }
 
 /*
@@ -769,7 +787,10 @@ bge_eee_autoneg(bge_t * bgep, boolean_t adv_100fdx, boolean_t adv_1000fdx)
 	val &= ~EEE_MODE_LPI_ENABLE;
 	bge_reg_put32(bgep, EEE_MODE_REG, val);
 
-	bge_phy_toggle_auxctl_smdsp(bgep, B_TRUE);
+	if (!bge_phy_dsp_begin(bgep)) {
+		BGE_REPORT((bgep, "EEE setup skipped: PHY not accessible"));
+		return;
+	}
 
 	mii_val = 0;
 
@@ -806,12 +827,12 @@ bge_eee_autoneg(bge_t * bgep, boolean_t adv_100fdx, boolean_t adv_1000fdx)
 		/* fall through */
 	case CHIP_ASIC_REV_5720:
 	case CHIP_ASIC_REV_5762:
-		mii_val = bge_phydsp_read(bgep, MII_DSP_CH34TP2);
-		bge_phydsp_write(bgep, MII_DSP_CH34TP2,
-		    (mii_val | MII_DSP_CH34TP2_HIBW01));
+		if (bge_phydsp_read_st(bgep, MII_DSP_CH34TP2, &mii_val) == 0)
+			(void) bge_phydsp_write_st(bgep, MII_DSP_CH34TP2,
+			    (mii_val | MII_DSP_CH34TP2_HIBW01));
 	}
 
-	bge_phy_toggle_auxctl_smdsp(bgep, B_FALSE);
+	bge_phy_dsp_end(bgep);
 }
 
 void
@@ -871,10 +892,9 @@ bge_eee_adjust(bge_t * bgep)
 	}
 
 	if (!bgep->eee_lpi_wait) {
-		if (bgep->param_link_up) {
-			bge_phy_toggle_auxctl_smdsp(bgep, B_TRUE);
+		if (bgep->param_link_up && bge_phy_dsp_begin(bgep)) {
 			bge_phydsp_write(bgep, MII_DSP_TAP26, 0);
-			bge_phy_toggle_auxctl_smdsp(bgep, B_FALSE);
+			bge_phy_dsp_end(bgep);
 		}
 
 		/* Disable LPI requests */
@@ -896,10 +916,11 @@ bge_eee_enable(bge_t * bgep)
 	if (bgep->param_link_speed == 1000 &&
 	    (CHIP_ASIC_REV(bgep) == CHIP_ASIC_REV_5717 ||
 	    CHIP_ASIC_REV(bgep) == CHIP_ASIC_REV_5719)) {
-		bge_phy_toggle_auxctl_smdsp(bgep, B_TRUE);
-		bge_phydsp_write(bgep, MII_DSP_TAP26,
-		    MII_DSP_TAP26_ALNOKO | MII_DSP_TAP26_RMRXSTO);
-		bge_phy_toggle_auxctl_smdsp(bgep, B_FALSE);
+		if (bge_phy_dsp_begin(bgep)) {
+			bge_phydsp_write(bgep, MII_DSP_TAP26,
+			    MII_DSP_TAP26_ALNOKO | MII_DSP_TAP26_RMRXSTO);
+			bge_phy_dsp_end(bgep);
+		}
 	}
 
 	val = bge_reg_get32(bgep, EEE_MODE_REG);

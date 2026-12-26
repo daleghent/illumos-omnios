@@ -1297,13 +1297,67 @@ bge_ape_phy_lock(bge_t *bgep)
 	}
 }
 
-uint16_t
-bge_mii_get16(bge_t *bgep, bge_regno_t regno)
+/*
+ * Hold the APE PHY lock across a sequence of PHY accesses that has to be
+ * made as one, such as a read-modify-write.  Holds nest: only the first
+ * takes the lock and only the last gives it up, so the accesses made
+ * inside use it without taking it again.  Returns 0, or -1 if the lock
+ * could not be taken, in which case the sequence must not be started.
+ * genlock covers the count.
+ */
+int
+bge_mii_hold(bge_t *bgep)
 {
-	uint16_t data;
+	ASSERT(mutex_owned(bgep->genlock));
 
-	BGE_TRACE(("bge_mii_get16($%p, 0x%lx)",
+	if (bgep->mii_hold == 0 &&
+	    bge_ape_lock(bgep, bge_ape_phy_lock(bgep)) != 0)
+		return (-1);
+	bgep->mii_hold++;
+	return (0);
+}
+
+void
+bge_mii_release(bge_t *bgep)
+{
+	ASSERT(mutex_owned(bgep->genlock));
+	ASSERT(bgep->mii_hold != 0);
+
+	if (--bgep->mii_hold == 0)
+		bge_ape_unlock(bgep, bge_ape_phy_lock(bgep));
+}
+
+/*
+ * PHY register access that says whether it was made.  It fails only
+ * when the APE PHY lock cannot be taken.
+ */
+int
+bge_mii_get16_st(bge_t *bgep, bge_regno_t regno, uint16_t *datap)
+{
+	BGE_TRACE(("bge_mii_get16_st($%p, 0x%lx)",
 	    (void *)bgep, regno));
+
+	ASSERT(mutex_owned(bgep->genlock));
+
+	if (DEVICE_5906_SERIES_CHIPSETS(bgep) && ((regno == MII_AUX_CONTROL) ||
+	    (regno == MII_MSCONTROL))) {
+		*datap = 0;
+		return (0);
+	}
+
+	if (bge_mii_hold(bgep) != 0)
+		return (-1);
+	*datap = bge_mii_access(bgep, regno, 0, MI_COMMS_COMMAND_READ);
+	bge_mii_release(bgep);
+
+	return (0);
+}
+
+int
+bge_mii_put16_st(bge_t *bgep, bge_regno_t regno, uint16_t data)
+{
+	BGE_TRACE(("bge_mii_put16_st($%p, 0x%lx, 0x%x)",
+	    (void *)bgep, regno, data));
 
 	ASSERT(mutex_owned(bgep->genlock));
 
@@ -1311,54 +1365,88 @@ bge_mii_get16(bge_t *bgep, bge_regno_t regno)
 	    (regno == MII_MSCONTROL)))
 		return (0);
 
-	if (bge_ape_lock(bgep, bge_ape_phy_lock(bgep)) != 0)
-		return ((uint16_t)~0u);
-	data = bge_mii_access(bgep, regno, 0, MI_COMMS_COMMAND_READ);
-	bge_ape_unlock(bgep, bge_ape_phy_lock(bgep));
+	if (bge_mii_hold(bgep) != 0)
+		return (-1);
+	(void) bge_mii_access(bgep, regno, data, MI_COMMS_COMMAND_WRITE);
+	bge_mii_release(bgep);
 
+	return (0);
+}
+
+/*
+ * The plain forms, for the many callers that have no use for a failure:
+ * a read that failed returns all ones, which is what a read of a missing
+ * PHY returns too, and a write that failed is dropped.  Anything that
+ * writes back what it has read has to use the forms above.
+ */
+uint16_t
+bge_mii_get16(bge_t *bgep, bge_regno_t regno)
+{
+	uint16_t data;
+
+	if (bge_mii_get16_st(bgep, regno, &data) != 0)
+		return ((uint16_t)~0u);
 	return (data);
 }
 
 void
 bge_mii_put16(bge_t *bgep, bge_regno_t regno, uint16_t data)
 {
-	BGE_TRACE(("bge_mii_put16($%p, 0x%lx, 0x%x)",
+	(void) bge_mii_put16_st(bgep, regno, data);
+}
+
+int
+bge_phydsp_read_st(bge_t *bgep, bge_regno_t regno, uint16_t *datap)
+{
+	int ret;
+
+	BGE_TRACE(("bge_phydsp_read_st($%p, 0x%lx)",
+	    (void *)bgep, regno));
+
+	ASSERT(mutex_owned(bgep->genlock));
+
+	if (bge_mii_hold(bgep) != 0)
+		return (-1);
+	ret = bge_mii_put16_st(bgep, MII_DSP_ADDRESS, regno);
+	if (ret == 0)
+		ret = bge_mii_get16_st(bgep, MII_DSP_RW_PORT, datap);
+	bge_mii_release(bgep);
+	return (ret);
+}
+
+int
+bge_phydsp_write_st(bge_t *bgep, bge_regno_t regno, uint16_t data)
+{
+	int ret;
+
+	BGE_TRACE(("bge_phydsp_write_st($%p, 0x%lx, 0x%x)",
 	    (void *)bgep, regno, data));
 
 	ASSERT(mutex_owned(bgep->genlock));
 
-	if (DEVICE_5906_SERIES_CHIPSETS(bgep) && ((regno == MII_AUX_CONTROL) ||
-	    (regno == MII_MSCONTROL)))
-		return;
-
-	if (bge_ape_lock(bgep, bge_ape_phy_lock(bgep)) != 0)
-		return;
-	(void) bge_mii_access(bgep, regno, data, MI_COMMS_COMMAND_WRITE);
-	bge_ape_unlock(bgep, bge_ape_phy_lock(bgep));
+	if (bge_mii_hold(bgep) != 0)
+		return (-1);
+	ret = bge_mii_put16_st(bgep, MII_DSP_ADDRESS, regno);
+	if (ret == 0)
+		ret = bge_mii_put16_st(bgep, MII_DSP_RW_PORT, data);
+	bge_mii_release(bgep);
+	return (ret);
 }
 
 uint16_t
 bge_phydsp_read(bge_t *bgep, bge_regno_t regno)
 {
-	BGE_TRACE(("bge_phydsp_read($%p, 0x%lx)",
-	          (void *)bgep, regno));
+	uint16_t data;
 
-	ASSERT(mutex_owned(bgep->genlock));
-
-	bge_mii_put16(bgep, MII_DSP_ADDRESS, regno);
-	return bge_mii_get16(bgep, MII_DSP_RW_PORT);
+	if (bge_phydsp_read_st(bgep, regno, &data) != 0)
+		return ((uint16_t)~0u);
+	return (data);
 }
 
 void
 bge_phydsp_write(bge_t *bgep, bge_regno_t regno, uint16_t data)
 {
-	BGE_TRACE(("bge_phydsp_write($%p, 0x%lx, 0x%x)",
-	          (void *)bgep, regno, data));
-
-	ASSERT(mutex_owned(bgep->genlock));
-
-	bge_mii_put16(bgep, MII_DSP_ADDRESS, regno);
-	bge_mii_put16(bgep, MII_DSP_RW_PORT, data);
+	(void) bge_phydsp_write_st(bgep, regno, data);
 }
 
 #undef	BGE_DBG
@@ -3950,13 +4038,14 @@ bge_wait_bootcode(bge_t *bgep)
  * Poll for completion of chip's ROM firmware; also, at least on the
  * first time through, find and return the hardware MAC address, if any.
  */
-static uint64_t
-bge_poll_firmware(bge_t *bgep)
+static boolean_t
+bge_poll_firmware(bge_t *bgep, uint64_t *macp)
 {
 	uint64_t magic;
 	uint64_t mac;
 	uint32_t gen, val;
 	uint32_t i;
+	boolean_t ready = B_FALSE;
 
 	/*
 	 * Step 19: poll for firmware completion (GENCOMM port set
@@ -3990,6 +4079,7 @@ bge_poll_firmware(bge_t *bgep)
 		}
 		BGE_DEBUG(("bge_poll_firmware($%p): return after %d loops",
 		    (void *)bgep, i));
+		ready = (val & VCPU_INIT_DONE) != 0;
 		mac = bge_reg_get64(bgep, MAC_ADDRESS_REG(0));
 	} else {
 		for (i = 0; i < 1000; ++i) {
@@ -4002,6 +4092,7 @@ bge_poll_firmware(bge_t *bgep)
 				if (gen != ~T3_MAGIC_NUMBER)
 					continue;
 			}
+			ready = B_TRUE;
 			if (mac != 0ULL)
 				break;
 			if (bgep->bge_chip_state != BGE_CHIP_INITIAL)
@@ -4015,7 +4106,8 @@ bge_poll_firmware(bge_t *bgep)
 	BGE_DEBUG(("bge_poll_firmware: MAC %016llx, GENCOMM %016llx",
 	    mac, magic));
 
-	return (mac);
+	*macp = mac;
+	return (ready);
 }
 
 /*
@@ -4057,6 +4149,13 @@ bge_chip_mac_clock_override(bge_t *bgep, boolean_t on)
  */
 #define	MAX_TRY_NVMEM_ACQUIRE	10000
 
+/*
+ * Tries, of about 1 ms each, to get the APE GRC lock for a reset.  This
+ * allows for all the other ports of the device being reset as well, and
+ * for one whose bootcode does not finish, which holds the lock for a second.
+ */
+#define	MAX_TRY_APE_LOCK	2000
+
 int
 bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 {
@@ -4071,6 +4170,7 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 	uint32_t i, tries;
 	uint32_t mailbox;
 	int retval = DDI_SUCCESS;
+	boolean_t grc_locked = B_TRUE;
 
 	BGE_TRACE(("bge_chip_reset($%p, %d)",
 		(void *)bgep, enable_dma));
@@ -4187,7 +4287,23 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 		BGE_DEBUG(("%s: fail to acquire nvram lock",
 			bgep->ifname));
 
-	bge_ape_lock(bgep, BGE_APE_LOCK_GRC);
+	/*
+	 * Take the APE GRC lock, which keeps the management firmware off
+	 * the chip's registers while it resets.  The other ports of the
+	 * device use the same lock, and each holds it until its bootcode has
+	 * finished, which takes about 120 ms.  If it cannot be had the reset
+	 * goes on, as stopping half way would leave the chip worse off, but
+	 * it is reported as failed so that the caller does not trust the
+	 * result.
+	 */
+	for (tries = 0; tries < MAX_TRY_APE_LOCK; tries++)
+		if ((grc_locked = (bge_ape_lock(bgep,
+		    BGE_APE_LOCK_GRC) == 0)) != B_FALSE)
+			break;
+	if (!grc_locked) {
+		BGE_REPORT((bgep, "chip reset: cannot get the APE GRC lock"));
+		retval = DDI_FAILURE;
+	}
 
 	if (!bgep->asf_enabled) {
 		magic = (uint64_t)T3_MAGIC_NUMBER << 32;
@@ -4310,7 +4426,18 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 	/*
 	 * Steps 16-17: poll for firmware completion
 	 */
-	mac = bge_poll_firmware(bgep);
+	if (!bge_poll_firmware(bgep, &mac)) {
+		BGE_REPORT((bgep, "chip reset: the bootcode did not finish"));
+		if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
+		    DEVICE_5725_SERIES_CHIPSETS(bgep) ||
+		    DEVICE_57765_SERIES_CHIPSETS(bgep)) {
+			/* Wait for bootcode before mode control. */
+			if (grc_locked)
+				bge_ape_unlock(bgep, BGE_APE_LOCK_GRC);
+			bge_chip_mac_clock_override(bgep, B_FALSE);
+			goto reset_failed;
+		}
+	}
 
 	/*
 	 * Steps 14-15: Configure DMA endianness options.  See the
@@ -4330,7 +4457,8 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 		tmp |= bge_reg_get32(bgep, MODE_CONTROL_REG) & MODE_APE_BITS;
 	bge_reg_put32(bgep, MODE_CONTROL_REG, tmp);
 
-	bge_ape_unlock(bgep, BGE_APE_LOCK_GRC);
+	if (grc_locked)
+		bge_ape_unlock(bgep, BGE_APE_LOCK_GRC);
 
 	bge_chip_mac_clock_override(bgep, B_FALSE);
 
@@ -4409,6 +4537,8 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 		retval = DDI_FAILURE;
 	}
 
+	if (retval != DDI_SUCCESS)
+		goto reset_failed;
 	/* Enable MSI code */
 	if (bgep->intr_type == DDI_INTR_TYPE_MSI)
 		bge_reg_set32(bgep, MSI_MODE_REG,
@@ -4477,7 +4607,13 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 	 */
 	bgep->chip_resets += 1;
 	bgep->bge_chip_state = BGE_CHIP_RESET;
-	return (retval);
+	return (DDI_SUCCESS);
+
+reset_failed:
+	bgep->bge_chip_state = BGE_CHIP_STOPPED;
+	if (!bgep->asf_enabled)
+		bge_ape_driver_state_change(bgep, BGE_SHUTDOWN_RESET);
+	return (DDI_FAILURE);
 }
 
 /*
@@ -4615,7 +4751,6 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	uint32_t reg;
 	uint32_t regval;
 	uint32_t mhcr;
-	int retval = DDI_SUCCESS;
 	int i;
 
 	BGE_TRACE(("bge_chip_start($%p)",
@@ -4799,10 +4934,10 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	    DEVICE_57765_SERIES_CHIPSETS(bgep))
 		regval |= BUFFER_MANAGER_MODE_MBLOW_ATTN_ENABLE;
 	if (!bge_chip_enable_engine(bgep, BUFFER_MANAGER_MODE_REG, regval))
-		retval = DDI_FAILURE;
+		goto start_failed;
 
 	if (!bge_chip_enable_engine(bgep, FTQ_RESET_REG, 0))
-		retval = DDI_FAILURE;
+		goto start_failed;
 
 	/*
 	 * Steps 37-39: initialise Receive Buffer (Producer) RCBs
@@ -4930,7 +5065,7 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	 * Step 96: set up multicast filters
 	 */
 	if (bge_chip_sync(bgep, B_FALSE) == DDI_FAILURE)
-		retval = DDI_FAILURE;
+		goto start_failed;
 
 	/*
 	 * Step 49: configure the MTU
@@ -4998,7 +5133,7 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	 * Steps 57-58: stop (?) the Host Coalescing Engine
 	 */
 	if (!bge_chip_disable_engine(bgep, HOST_COALESCE_MODE_REG, ~0))
-		retval = DDI_FAILURE;
+		goto start_failed;
 
 	/*
 	 * Steps 59-62: initialise Host Coalescing parameters
@@ -5074,17 +5209,17 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	    DEVICE_57765_SERIES_CHIPSETS(bgep))
 		coalmode = COALESCE_CLR_TICKS_RX;
 	if (!bge_chip_enable_engine(bgep, HOST_COALESCE_MODE_REG, coalmode))
-		retval = DDI_FAILURE;
+		goto start_failed;
 	if (!bge_chip_enable_engine(bgep, RCV_BD_COMPLETION_MODE_REG,
 	    STATE_MACHINE_ATTN_ENABLE_BIT))
-		retval = DDI_FAILURE;
+		goto start_failed;
 	if (!bge_chip_enable_engine(bgep, RCV_LIST_PLACEMENT_MODE_REG, 0))
-		retval = DDI_FAILURE;
+		goto start_failed;
 
 	if (DEVICE_5704_SERIES_CHIPSETS(bgep))
 		if (!bge_chip_enable_engine(bgep, RCV_LIST_SELECTOR_MODE_REG,
 		    STATE_MACHINE_ATTN_ENABLE_BIT))
-			retval = DDI_FAILURE;
+			goto start_failed;
 
 	/*
 	 * Step 72: Enable MAC DMA engines
@@ -5146,7 +5281,7 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	 */
 	if (DEVICE_5704_SERIES_CHIPSETS(bgep))
 		if (!bge_chip_enable_engine(bgep, DMA_COMPLETION_MODE_REG, 0))
-			retval = DDI_FAILURE;
+			goto start_failed;
 	dma_wrprio = (bge_dma_wrprio << DMA_PRIORITY_SHIFT) |
 	    ALL_DMA_ATTN_BITS;
 	/* the 5723 check here covers all newer chip families (OK) */
@@ -5157,7 +5292,7 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	}
 	if (!bge_chip_enable_engine(bgep, WRITE_DMA_MODE_REG,
 	    dma_wrprio))
-		retval = DDI_FAILURE;
+		goto start_failed;
 
 	drv_usecwait(40);
 
@@ -5185,37 +5320,37 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 		    RDMA_MODE_FIFO_LONG_BURST;
 	}
 	if (!bge_chip_enable_engine(bgep, READ_DMA_MODE_REG, regval))
-		retval = DDI_FAILURE;
+		goto start_failed;
 
 	drv_usecwait(40);
 
 	if (!bge_chip_enable_engine(bgep, RCV_DATA_COMPLETION_MODE_REG,
 	    STATE_MACHINE_ATTN_ENABLE_BIT))
-		retval = DDI_FAILURE;
+		goto start_failed;
 	if (DEVICE_5704_SERIES_CHIPSETS(bgep))
 		if (!bge_chip_enable_engine(bgep,
 		    MBUF_CLUSTER_FREE_MODE_REG, 0))
-			retval = DDI_FAILURE;
+			goto start_failed;
 	if (!bge_chip_enable_engine(bgep, SEND_DATA_COMPLETION_MODE_REG, 0))
-		retval = DDI_FAILURE;
+		goto start_failed;
 	if (!bge_chip_enable_engine(bgep, SEND_BD_COMPLETION_MODE_REG,
 	    STATE_MACHINE_ATTN_ENABLE_BIT))
-		retval = DDI_FAILURE;
+		goto start_failed;
 	if (!bge_chip_enable_engine(bgep, RCV_BD_INITIATOR_MODE_REG,
 	    RCV_BD_DISABLED_RING_ATTN))
-		retval = DDI_FAILURE;
+		goto start_failed;
 	if (!bge_chip_enable_engine(bgep, RCV_DATA_BD_INITIATOR_MODE_REG,
 	    RCV_DATA_BD_ILL_RING_ATTN))
-		retval = DDI_FAILURE;
+		goto start_failed;
 	if (!bge_chip_enable_engine(bgep, SEND_DATA_INITIATOR_MODE_REG,
 	    bgep->lso_enabled ? SEND_DATA_INITIATOR_HW_LSO : 0))
-		retval = DDI_FAILURE;
+		goto start_failed;
 	if (!bge_chip_enable_engine(bgep, SEND_BD_INITIATOR_MODE_REG,
 	    STATE_MACHINE_ATTN_ENABLE_BIT))
-		retval = DDI_FAILURE;
+		goto start_failed;
 	if (!bge_chip_enable_engine(bgep, SEND_BD_SELECTOR_MODE_REG,
 	    STATE_MACHINE_ATTN_ENABLE_BIT))
-		retval = DDI_FAILURE;
+		goto start_failed;
 
 	drv_usecwait(40);
 
@@ -5230,7 +5365,7 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 		regval |= TRANSMIT_MODE_MBUF_LOCKUP_FIX;
 	}
 	if (!bge_chip_enable_engine(bgep, TRANSMIT_MAC_MODE_REG, regval))
-		retval = DDI_FAILURE;
+		goto start_failed;
 
 	drv_usecwait(100);
 
@@ -5246,7 +5381,7 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 		regval |= RECEIVE_MODE_KEEP_VLAN_TAG;
 	regval |= bge_chip_rss_mode(bgep);
 	if (!bge_chip_enable_engine(bgep, RECEIVE_MAC_MODE_REG, regval))
-		retval = DDI_FAILURE;
+		goto start_failed;
 
 	drv_usecwait(100);
 
@@ -5314,13 +5449,14 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	if (reset_phys)
 	{
 		if (bge_phys_update(bgep) == DDI_FAILURE)
-			retval = DDI_FAILURE;
-		/* forcing a mac link update here */
-		bge_phys_check(bgep);
-		bgep->link_state = (bgep->param_link_up) ? LINK_STATE_UP :
-		                                           LINK_STATE_DOWN;
-		bge_sync_mac_modes(bgep);
-		mac_link_update(bgep->mh, bgep->link_state);
+			goto start_failed;
+		/* Publish only a valid sample or an established MAC loop. */
+		bgep->link_state = LINK_STATE_UNKNOWN;
+		if (bge_phys_check(bgep) || bgep->mac_lb_link) {
+			bgep->link_state = bgep->param_link_up ?
+			    LINK_STATE_UP : LINK_STATE_DOWN;
+			bge_sync_mac_modes(bgep);
+		}
 	}
 
 	/*
@@ -5379,11 +5515,21 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 		bge_cfg_clr32(bgep, PCI_CONF_BGE_MHCR,
 		    bgep->chipid.mask_pci_int);
 
-	/*
-	 * All done!
-	 */
+	if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK ||
+	    bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
+		goto start_failed;
+
 	bgep->bge_chip_state = BGE_CHIP_RUNNING;
-	return (retval);
+	if (reset_phys)
+		mac_link_update(bgep->mh, bgep->link_state);
+	return (DDI_SUCCESS);
+
+start_failed:
+	/* Engines may already be active, even on the direct start path. */
+	bge_chip_stop(bgep, B_FALSE);
+	if (!bgep->asf_enabled)
+		bge_ape_driver_state_change(bgep, BGE_SHUTDOWN_RESET);
+	return (DDI_FAILURE);
 }
 
 

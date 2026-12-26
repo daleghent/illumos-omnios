@@ -441,24 +441,29 @@ bge_start(bge_t *bgep, boolean_t reset_phys)
 int
 bge_restart(bge_t *bgep, boolean_t reset_phys)
 {
-	int retval = DDI_SUCCESS;
 	ASSERT(mutex_owned(bgep->genlock));
 
-	if (bgep->asf_enabled) {
-		if (bge_reset(bgep, ASF_MODE_POST_INIT) != DDI_SUCCESS)
-			retval = DDI_FAILURE;
-	} else
-		if (bge_reset(bgep, ASF_MODE_NONE) != DDI_SUCCESS)
-			retval = DDI_FAILURE;
+	if (bge_reset(bgep, bgep->asf_enabled ? ASF_MODE_POST_INIT :
+	    ASF_MODE_NONE) != DDI_SUCCESS)
+		return (DDI_FAILURE);
 	if (bgep->bge_mac_state == BGE_MAC_STARTED) {
 		if (bge_start(bgep, reset_phys) != DDI_SUCCESS)
-			retval = DDI_FAILURE;
+			return (DDI_FAILURE);
 		bgep->watchdog = 0;
 		ddi_trigger_softintr(bgep->drain_id);
+	} else if (!bgep->asf_enabled) {
+		/*
+		 * The reset told the APE management firmware that the driver
+		 * is running, but the interface is stopped and the chip is
+		 * left idle (an MTU change on a stopped interface, or a
+		 * recovery): the state the APE is told is that of the
+		 * interface, not that of the chip reset.
+		 */
+		bge_ape_driver_state_change(bgep, BGE_SHUTDOWN_RESET);
 	}
 
 	BGE_DEBUG(("bge_restart($%p, %d) done", (void *)bgep, reset_phys));
-	return (retval);
+	return (DDI_SUCCESS);
 }
 
 
@@ -565,16 +570,6 @@ bge_m_start(void *arg)
 	bgep->bge_mac_state = BGE_MAC_STARTED;
 	BGE_DEBUG(("bge_m_start($%p) done", arg));
 
-	if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK) {
-		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
-		mutex_exit(bgep->genlock);
-		return (EIO);
-	}
-	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK) {
-		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
-		mutex_exit(bgep->genlock);
-		return (EIO);
-	}
 	if (bgep->asf_enabled) {
 		if (bgep->asf_status != ASF_STAT_RUN) {
 			/* start ASF heart beat */

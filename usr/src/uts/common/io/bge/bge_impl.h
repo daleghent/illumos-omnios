@@ -981,6 +981,7 @@ typedef struct bge {
 	uint64_t		intr_updates;	/* # of status updates	*/
 	uint64_t		intr_chk_updates; /* ... at last check	*/
 	uint_t			intr_chk_stuck;	/* # of stuck checks	*/
+	uint_t			mii_hold;	/* APE PHY lock holds	*/
 	enum bge_mac_state	bge_mac_state;	/* definitions above	*/
 	enum bge_chip_state	bge_chip_state;	/* definitions above	*/
 	boolean_t		send_hw_tcp_csum;
@@ -1269,6 +1270,12 @@ typedef struct bge {
 /* bge_chip.c */
 uint16_t bge_mii_get16(bge_t *bgep, bge_regno_t regno);
 void bge_mii_put16(bge_t *bgep, bge_regno_t regno, uint16_t value);
+int bge_mii_get16_st(bge_t *bgep, bge_regno_t regno, uint16_t *datap);
+int bge_mii_put16_st(bge_t *bgep, bge_regno_t regno, uint16_t value);
+int bge_mii_hold(bge_t *bgep);
+void bge_mii_release(bge_t *bgep);
+int bge_phydsp_read_st(bge_t *bgep, bge_regno_t regno, uint16_t *datap);
+int bge_phydsp_write_st(bge_t *bgep, bge_regno_t regno, uint16_t value);
 uint16_t bge_phydsp_read(bge_t *bgep, bge_regno_t regno);
 void bge_phydsp_write(bge_t *bgep, bge_regno_t regno, uint16_t value);
 uint32_t bge_reg_get32(bge_t *bgep, bge_regno_t regno);
