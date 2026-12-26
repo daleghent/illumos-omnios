@@ -2564,6 +2564,16 @@ bge_chip_id_init(bge_t *bgep)
 		cidp->mask_pci_int = LE_32(MHCR_MASK_PCI_INT_OUTPUT);
 #endif
 		cidp->bge_dma_rwctrl = LE_32(PDRWCR_VAR_5717);
+		/*
+		 * Tagged-status interrupt workaround; see
+		 * PDRWCR_TAGGED_STATUS_WA.  The 5717 C0 is handled as a
+		 * 5720 A0 above, so it gets the workaround too.
+		 */
+		if (cidp->device == DEVICE_ID_5719 ||
+		    cidp->device == DEVICE_ID_5720) {
+			cidp->bge_dma_rwctrl |=
+			    LE_32(PDRWCR_TAGGED_STATUS_WA);
+		}
 		cidp->pci_type = BGE_PCI_E;
 		cidp->mbuf_lo_water_rdma = RDMA_MBUF_LOWAT_5705;
 		cidp->mbuf_lo_water_rmac = MAC_RX_MBUF_LOWAT_5717;
@@ -4016,6 +4026,16 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 	}
 
 	/*
+	 * The 5725 and 5727 can stall transmit at 100 Mb/s with traffic
+	 * in both directions unless the MAC clock override is on.
+	 */
+	if (DEVICE_5725_SERIES_CHIPSETS(bgep)) {
+		tmp = bge_reg_get32(bgep, CPMU_CLCK_ORIDE_EN_REG);
+		bge_reg_put32(bgep, CPMU_CLCK_ORIDE_EN_REG,
+		    tmp | CPMU_CLCK_ORIDE_EN_MAC_CLCK);
+	}
+
+	/*
 	 * Step 18: enable external memory -- doesn't apply.
 	 *
 	 * However we take the opportunity to set the MLCR anyway, as
@@ -4225,8 +4245,13 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 		reg = (CHIP_ASIC_REV(bgep) == CHIP_ASIC_REV_5762)
 		          ? RDMA_RSRV_CTRL_REG2 : RDMA_RSRV_CTRL_REG;
 		regval = bge_reg_get32(bgep, reg);
-		if ((bgep->chipid.device == DEVICE_ID_5719) ||
-		    (bgep->chipid.device == DEVICE_ID_5720) ||
+		/*
+		 * Raise the TX margin and the FIFO watermarks to avoid TX
+		 * data corruption and FIFO overflows.  Of these chips only
+		 * the 5719 A0 and the 5725/5727 need it; the others keep the
+		 * values the bootcode set.
+		 */
+		if ((CHIP_ASIC_REV_PROD_ID(bgep) == CHIP_ASIC_REV_5719_A0) ||
 		    (CHIP_ASIC_REV(bgep) == CHIP_ASIC_REV_5762)) {
 			regval &= ~(RDMA_RSRV_CTRL_TXMRGN_MASK |
 			            RDMA_RSRV_CTRL_FIFO_LWM_MASK |
@@ -4634,8 +4659,14 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	    DEVICE_5717_SERIES_CHIPSETS(bgep) ||
 	    DEVICE_5725_SERIES_CHIPSETS(bgep))
 		bge_dma_rdprio = 0;
-	if (!bge_chip_enable_engine(bgep, READ_DMA_MODE_REG,
-	    (bge_dma_rdprio << DMA_PRIORITY_SHIFT) | ALL_DMA_ATTN_BITS))
+	regval = (bge_dma_rdprio << DMA_PRIORITY_SHIFT) | ALL_DMA_ATTN_BITS;
+	/*
+	 * The 5717 C0 is handled as a 5720 A0, and does not need this.
+	 */
+	if (bgep->chipid.device == DEVICE_ID_5717 ||
+	    bgep->chipid.device == DEVICE_ID_5718)
+		regval |= RDMA_MODE_MULT_DMA_RD_DIS;
+	if (!bge_chip_enable_engine(bgep, READ_DMA_MODE_REG, regval))
 		retval = DDI_FAILURE;
 
 	drv_usecwait(40);
@@ -4675,6 +4706,7 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	 */
 	regval = 0;
 	if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
+	    DEVICE_5725_SERIES_CHIPSETS(bgep) ||
 	    DEVICE_57765_SERIES_CHIPSETS(bgep)) {
 		regval |= TRANSMIT_MODE_MBUF_LOCKUP_FIX;
 	}
@@ -4683,14 +4715,18 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 
 	drv_usecwait(100);
 
-	if (!bgep->asf_enabled) {
-		if (!bge_chip_enable_engine(bgep, RECEIVE_MAC_MODE_REG,
-		    RECEIVE_MODE_KEEP_VLAN_TAG))
-			retval = DDI_FAILURE;
-	} else {
-		if (!bge_chip_enable_engine(bgep, RECEIVE_MAC_MODE_REG, 0))
-			retval = DDI_FAILURE;
-	}
+	/*
+	 * Without IPV4_FRAG_FIX the 5725 and 5727 can take some IPv4
+	 * fragments for management (RMCP) traffic and pass them to the
+	 * APE instead of the host.
+	 */
+	regval = 0;
+	if (DEVICE_5725_SERIES_CHIPSETS(bgep))
+		regval |= RECEIVE_MODE_IPV4_FRAG_FIX;
+	if (!bgep->asf_enabled)
+		regval |= RECEIVE_MODE_KEEP_VLAN_TAG;
+	if (!bge_chip_enable_engine(bgep, RECEIVE_MAC_MODE_REG, regval))
+		retval = DDI_FAILURE;
 
 	drv_usecwait(100);
 

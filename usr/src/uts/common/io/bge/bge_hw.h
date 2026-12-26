@@ -435,6 +435,14 @@ extern "C" {
 #define	PDRWCR_MIN_BEAT_MASK		0x000000ff
 
 /*
+ * On the 5717 and later chips the low byte holds other controls.  The
+ * 5719 and 5720 need TAGGED_STATUS_WA set, or they can occasionally miss
+ * the status tag written to the interrupt mailbox and leave interrupts
+ * disabled.
+ */
+#define	PDRWCR_TAGGED_STATUS_WA		0x00000080
+
+/*
  * These are the actual values to be put into the fields shown above
  */
 #define	PDRWCR_RWCMDS			0x76000000	/* MW and MR	*/
@@ -670,6 +678,7 @@ extern "C" {
  * Receive MAC Mode Register
  * (RECEIVE_MAC_MODE_REG, 0x0468)
  */
+#define	RECEIVE_MODE_IPV4_FRAG_FIX	0x02000000
 #define	RECEIVE_MODE_KEEP_VLAN_TAG	0x00000400
 #define	RECEIVE_MODE_NO_CRC_CHECK	0x00000200
 #define	RECEIVE_MODE_PROMISCUOUS	0x00000100
@@ -753,6 +762,12 @@ extern "C" {
  *     before the status block
  */
 #define	DMA_STATUS_TAG_FIX_CQ12384	0x20000000
+
+/*
+ * Read DMA Mode Register, 5717 and 5718: allow only one outstanding
+ * read DMA, to avoid a read DMA erratum
+ */
+#define	RDMA_MODE_MULT_DMA_RD_DIS	0x01000000
 
 /*
  * End of state machine control register definitions
@@ -1189,6 +1204,8 @@ extern "C" {
  */
 #define	CPMU_CLCK_ORIDE_REG		0x3624
 #define	CPMU_CLCK_ORIDE_MAC_ORIDE_EN	0x80000000
+#define	CPMU_CLCK_ORIDE_EN_REG		0x3628
+#define	CPMU_CLCK_ORIDE_EN_MAC_CLCK	0x00002000
 #define	CPMU_STATUS_REG			0x362c
 #define	CPMU_STATUS_FUNC_NUM		0x20000000
 #define	CPMU_STATUS_FUNC_NUM_SHIFT	29
