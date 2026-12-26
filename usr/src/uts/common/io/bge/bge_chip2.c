@@ -2524,6 +2524,13 @@ bge_chip_id_init(bge_t *bgep)
 			cidp->chip_label = 5718;
 		} else if (cidp->device == DEVICE_ID_5719) {
 			cidp->chip_label = 5719;
+			/*
+			 * Jumbo frames do not work on the first stepping of
+			 * the 5719.
+			 */
+			if (CHIP_ASIC_REV_PROD_ID(bgep) ==
+			    CHIP_ASIC_REV_5719_A0)
+				cidp->flags |= CHIP_FLAG_NO_JUMBO;
 		} else if (cidp->device == DEVICE_ID_5720) {
 			if (pci_config_get16(bgep->cfg_handle, PCI_CONF_DEVID) ==
 			    DEVICE_ID_5717_C0) {
@@ -3003,9 +3010,15 @@ bge_chip_id_init(bge_t *bgep)
 		    DEVICE_57765_SERIES_CHIPSETS(bgep)) {
 			cidp->mbuf_lo_water_rdma =
 			    RDMA_MBUF_LOWAT_5714_JUMBO;
-			cidp->mbuf_lo_water_rmac =
-			    MAC_RX_MBUF_LOWAT_5714_JUMBO;
-			cidp->mbuf_hi_water = MBUF_HIWAT_5714_JUMBO;
+			if (DEVICE_5714_SERIES_CHIPSETS(bgep)) {
+				cidp->mbuf_lo_water_rmac =
+				    MAC_RX_MBUF_LOWAT_5714_JUMBO;
+				cidp->mbuf_hi_water = MBUF_HIWAT_5714_JUMBO;
+			} else {
+				cidp->mbuf_lo_water_rmac =
+				    MAC_RX_MBUF_LOWAT_5717_JUMBO;
+				cidp->mbuf_hi_water = MBUF_HIWAT_5717_JUMBO;
+			}
 			cidp->jumbo_slots = 0;
 			cidp->std_buf_size = BGE_JUMBO_BUFF_SIZE;
 		} else {
@@ -4206,9 +4219,11 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	uint32_t ledctl;
 	uint32_t mtu;
 	uint32_t maxring;
+	uint32_t nrcbs;
 	uint32_t stats_mask;
 	uint32_t dma_wrprio;
 	uint64_t ring;
+	bge_rcb_t unused_rcb;
 	uint32_t reg;
 	uint32_t regval;
 	uint32_t mhcr;
@@ -4382,6 +4397,11 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	 * Steps 34-36: enable buffer manager & internal h/w queues
 	 */
 	regval = STATE_MACHINE_ATTN_ENABLE_BIT;
+	/*
+	 * Set on the 5719 only, as a workaround for transmit FIFO
+	 * underruns.  The bit is meant to be set and reads back set: it
+	 * is not a report of an underrun.
+	 */
 	if (bgep->chipid.device == DEVICE_ID_5719)
 		regval |= BUFFER_MANAGER_MODE_NO_TX_UNDERRUN;
 	if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
@@ -4434,6 +4454,14 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 		bge_reg_put32(bgep, MINI_RCV_BD_REPLENISH_REG,
 		    bge_replenish_mini);
 	}
+	if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
+	    DEVICE_5725_SERIES_CHIPSETS(bgep) ||
+	    DEVICE_57765_SERIES_CHIPSETS(bgep)) {
+		bge_reg_put32(bgep, STD_RCV_BD_REPLENISH_LWM_REG,
+		    STD_RCV_BD_REPLENISH_LWM_5717);
+		bge_reg_put32(bgep, JUMBO_RCV_BD_REPLENISH_LWM_REG,
+		    JUMBO_RCV_BD_REPLENISH_LWM_5717);
+	}
 
 	/*
 	 * Steps 41-43: clear Send Ring Producer Indices and initialise
@@ -4449,6 +4477,23 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 		bge_nic_putrcb(bgep, NIC_MEM_SEND_RING(ring),
 		    &bgep->send[ring].hw_rcb);
 	}
+
+	/*
+	 * The 5717 and later chips have more send ring control blocks than
+	 * bge uses, and the others are left enabled after a reset.  Mark
+	 * them disabled.
+	 */
+	if (DEVICE_5717_SERIES_CHIPSETS(bgep))
+		nrcbs = BGE_SEND_RCBS_5717;
+	else if (DEVICE_5725_SERIES_CHIPSETS(bgep) ||
+	    DEVICE_57765_SERIES_CHIPSETS(bgep))
+		nrcbs = BGE_SEND_RCBS_5725;
+	else
+		nrcbs = maxring;
+	bzero(&unused_rcb, sizeof (unused_rcb));
+	unused_rcb.flags = RCB_FLAG_RING_DISABLED;
+	for (ring = maxring; ring < nrcbs; ++ring)
+		bge_nic_putrcb(bgep, NIC_MEM_SEND_RING(ring), &unused_rcb);
 
 	/*
 	 * Steps 44-45: initialise Receive Return Rings
