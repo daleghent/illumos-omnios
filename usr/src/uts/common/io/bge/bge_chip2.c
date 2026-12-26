@@ -4850,6 +4850,8 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	 * Step 75: clear Interrupt Mailbox 0
 	 */
 	bge_mbx_put(bgep, INTERRUPT_MBOX_0_REG, 0);
+	bgep->intr_mbox = 0;
+	bgep->intr_chk_stuck = 0;
 
 	/*
 	 * Steps 76-87: Gentlemen, start your engines ...
@@ -5322,11 +5324,12 @@ bge_intr(caddr_t arg1, caddr_t arg2)
 		 * update, we'll loop around to do some more.
 		 * Eventually we'll get out of here ...
 		 */
-		bge_mbx_put(bgep, INTERRUPT_MBOX_0_REG,
-		    INTERRUPT_MBOX_ENABLE(flags));
+		bgep->intr_mbox = INTERRUPT_MBOX_ENABLE(flags);
+		bge_mbx_put(bgep, INTERRUPT_MBOX_0_REG, bgep->intr_mbox);
 		if (bgep->chipid.pci_type == BGE_PCI_E)
 			(void) bge_mbx_get(bgep, INTERRUPT_MBOX_0_REG);
 		bgep->missed_dmas = 0;
+		bgep->intr_updates++;
 	}
 
 	if (bgep->missed_dmas) {
@@ -5621,6 +5624,75 @@ bge_chip_factotum(caddr_t arg)
 }
 
 /*
+ * On the 5717, 5718 and the 57765 family, writing the status tag to the
+ * interrupt mailbox at the end of bge_intr() can, on rare occasions, fail
+ * to enable interrupts again.  The chip then raises no more interrupts,
+ * and the forced status update in bge_chip_cyclic() cannot raise one
+ * either, so received frames are never taken in.  Set bge_intr_check_all
+ * to run the check below on every chip.
+ */
+boolean_t bge_intr_check_all = B_FALSE;
+
+static boolean_t
+bge_chip_intr_check_needed(bge_t *bgep)
+{
+	if (bge_intr_check_all)
+		return (B_TRUE);
+
+	switch (bgep->chipid.device) {
+	case DEVICE_ID_5717:
+	case DEVICE_ID_5718:
+		return (B_TRUE);
+	default:
+		return (DEVICE_57765_SERIES_CHIPSETS(bgep));
+	}
+}
+
+/*
+ * If the status block has shown work pending at two checks in a row and
+ * no interrupt has taken in a status update since, write the last enable
+ * value to the interrupt mailbox again.  The chip then sees that its
+ * status tag is newer than the one we wrote, and interrupts.
+ */
+static void
+bge_chip_intr_check(bge_t *bgep)
+{
+	recv_ring_t *rrp;
+	send_ring_t *srp;
+	boolean_t pending;
+	uint_t ring;
+
+	ASSERT(mutex_owned(bgep->genlock));
+
+	pending = B_FALSE;
+	if (!bgep->bge_intr_running) {
+		DMA_SYNC(bgep->status_block, DDI_DMA_SYNC_FORKERNEL);
+		for (ring = 0; ring < bgep->chipid.rx_rings; ring++) {
+			rrp = &bgep->recv[ring];
+			if (!rrp->poll_flag &&
+			    *rrp->prod_index_p != rrp->rx_next)
+				pending = B_TRUE;
+		}
+		srp = &bgep->send[0];
+		if (*srp->cons_index_p != srp->tc_next)
+			pending = B_TRUE;
+	}
+
+	if (!pending || bgep->intr_updates != bgep->intr_chk_updates) {
+		bgep->intr_chk_updates = bgep->intr_updates;
+		bgep->intr_chk_stuck = 0;
+		return;
+	}
+
+	if (++bgep->intr_chk_stuck < 2)
+		return;
+
+	bgep->intr_chk_stuck = 0;
+	bgep->missed_intrs++;
+	bge_mbx_put(bgep, INTERRUPT_MBOX_0_REG, bgep->intr_mbox);
+}
+
+/*
  * High-level cyclic handler
  *
  * This routine schedules a (low-level) softint callback to the
@@ -5661,6 +5733,10 @@ bge_chip_cyclic(void *arg)
 		BGE_DEBUG(("eee cyclic, lpi enabled"));
 		bge_eee_enable(bgep);
 	}
+
+	if (bgep->bge_chip_state == BGE_CHIP_RUNNING &&
+	    bge_chip_intr_check_needed(bgep))
+		bge_chip_intr_check(bgep);
 
 	if (bgep->rdma_length_bug) {
 		/*

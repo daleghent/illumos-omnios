@@ -900,6 +900,11 @@ typedef struct bge {
 	uint64_t		chip_resets;	/* # of chip RESETs	*/
 	uint64_t		missed_dmas;	/* # of missed DMAs	*/
 	uint64_t		missed_updates;	/* # of missed updates	*/
+	uint64_t		missed_intrs;	/* # of intr re-enables	*/
+	uint64_t		intr_mbox;	/* last mailbox enable	*/
+	uint64_t		intr_updates;	/* # of status updates	*/
+	uint64_t		intr_chk_updates; /* ... at last check	*/
+	uint_t			intr_chk_stuck;	/* # of stuck checks	*/
 	enum bge_mac_state	bge_mac_state;	/* definitions above	*/
 	enum bge_chip_state	bge_chip_state;	/* definitions above	*/
 	boolean_t		send_hw_tcp_csum;

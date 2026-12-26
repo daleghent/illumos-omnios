@@ -479,6 +479,8 @@ static const bge_ksindex_t bge_driverinfo[] = {
 	{ 25,				"buff_mgr_status"	},
 	{ 26,				"rcv_init_status"	},
 
+	{ 27,				"missed_intrs"		},
+
 	{ -1,				NULL			}
 };
 
@@ -546,6 +548,8 @@ bge_driverinfo_update(kstat_t *ksp, int flag)
 		mutex_exit(bgep->genlock);
 		return (EIO);
 	}
+
+	(knp++)->value.ui64 = bgep->missed_intrs;
 	mutex_exit(bgep->genlock);
 
 	return (0);
