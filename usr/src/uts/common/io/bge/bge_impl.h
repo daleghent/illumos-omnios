@@ -257,6 +257,11 @@ extern int secpolicy_net_config(const cred_t *, boolean_t);
 #define	BGE_SEND_BUF_MAX	(BGE_SEND_BUF_NUM*BGE_SEND_BUF_ARRAY)
 
 /*
+ * Largest LSO message (IP datagram) handed to the chip to segment
+ */
+#define	BGE_LSO_MAXLEN		65535
+
+/*
  * PCI type. PCI-Express or PCI/PCIX
  */
 #define	BGE_PCI		0
@@ -470,6 +475,8 @@ typedef struct recv_ring {
  */
 typedef struct send_pkt {
 	uint16_t		vlan_tci;
+	uint16_t		lso_mss;	/* BD <mss>, 0 if not LSO */
+	uint16_t		lso_flags;	/* BD flags for LSO	*/
 	uint32_t		pflags;
 	boolean_t		tx_ready;
 	bge_queue_item_t	*txbuf_item;
@@ -544,6 +551,8 @@ typedef struct send_ring {
 	uint64_t		tx_nobd;
 	uint64_t		tx_nobuf;
 	uint64_t		tx_alloc_fail;
+	uint64_t		tx_lso;		/* LSO packets sent	*/
+	uint64_t		tx_lso_drop;	/* LSO packets dropped	*/
 	uint64_t		tx_cksum_drop;	/* sw cksum failed, dropped */
 
 	/*
@@ -915,6 +924,7 @@ typedef struct bge {
 	boolean_t		promisc;
 	boolean_t		manual_reset;
 	boolean_t		bootcode_wait;	/* resumed: power was off */
+	boolean_t		lso_enabled;	/* TCP segmentation offload */
 	uint32_t		led_ctrl;	/* LED control at chip start */
 	mac_led_mode_t		led_mode;	/* MAC_CAPAB_LED mode	*/
 	boolean_t		led_ident_on;	/* IDENT blink phase	*/
@@ -1242,6 +1252,7 @@ extern uint32_t bge_tx_ticks_norm;
 extern uint32_t bge_rx_count_norm;
 extern uint32_t bge_tx_count_norm;
 extern boolean_t bge_relaxed_ordering;
+extern boolean_t bge_lso_enable;
 
 void   bge_chip_msi_trig(bge_t *bgep);
 

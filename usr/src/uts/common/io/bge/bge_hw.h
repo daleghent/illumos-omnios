@@ -628,6 +628,7 @@ extern "C" {
 
 #define	TRANSMIT_MAC_MODE_REG		0x045c
 #define	SEND_DATA_INITIATOR_MODE_REG	0x0c00
+#define	SEND_DATA_INITIATOR_HW_LSO	0x00000008
 #define	SEND_DATA_COMPLETION_MODE_REG	0x1000
 #define	SEND_BD_SELECTOR_MODE_REG	0x1400
 #define	SEND_BD_INITIATOR_MODE_REG	0x1800
@@ -779,6 +780,9 @@ extern "C" {
  * read DMA, to avoid a read DMA erratum
  */
 #define	RDMA_MODE_MULT_DMA_RD_DIS	0x01000000
+#define	RDMA_MODE_FIFO_LONG_BURST	0x00030000	/* bits 17:16 = 11b */
+#define	RDMA_MODE_TSO4_ENABLE		0x08000000
+#define	RDMA_MODE_TSO6_ENABLE		0x10000000
 
 /*
  * End of state machine control register definitions
@@ -1912,11 +1916,11 @@ typedef struct {
 #ifdef	_BIG_ENDIAN
 	uint16_t	len;
 	uint16_t	flags;
-	uint16_t	reserved;
+	uint16_t	mss;
 	uint16_t	vlan_tci;
 #else
 	uint16_t	vlan_tci;
-	uint16_t	reserved;
+	uint16_t	mss;
 	uint16_t	flags;
 	uint16_t	len;
 #endif	/* _BIG_ENDIAN */
@@ -1937,6 +1941,17 @@ typedef struct {
 #define	SBD_FLAG_INSERT_SRC_ADDR	0x1000
 #define	SBD_FLAG_CHOOSE_SRC_ADDR	0x6000
 #define	SBD_FLAG_DONT_GEN_CRC		0x8000
+
+/*
+ * Hardware TCP segmentation on the 5717 and later: the <mss> field holds
+ * the MSS in bits 13:0 and bits 1:0 of the IP and TCP header length (in
+ * 32-bit words) in bits 15:14.  Bit 2 of the header length goes in flag
+ * bit 4, and bits 7:3 in flag bits 14:10.
+ */
+#define	SBD_MSS_MAX			0x3fff
+#define	SBD_MSS(mss, hlen)		((mss) | (((hlen) & 0x03) << 14))
+#define	SBD_FLAG_HDRLEN(hlen)		((((hlen) & 0xf8) << 7) | \
+					(((hlen) & 0x04) << 2))
 
 /*
  * Hardware-defined Receive Buffer Descriptor

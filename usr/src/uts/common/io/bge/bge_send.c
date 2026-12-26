@@ -274,6 +274,7 @@ restart:
 /*
  * ========== Send-side transmit routines ==========
  */
+#define	BGE_LSO_MSS_MIN		8	/* the chip's lower limit for <mss> */
 #define	TCP_CKSUM_OFFSET	16
 #define	UDP_CKSUM_OFFSET	6
 
@@ -427,28 +428,6 @@ bge_get_txbuf(bge_t *bgep, send_ring_t *srp)
 }
 
 /*
- * Return a chain of tx buffers, linked through <next>, to the push queue
- */
-static void
-bge_put_txbufs(send_ring_t *srp, bge_queue_item_t *head)
-{
-	bge_queue_item_t *tail;
-	bge_queue_t *txbuf_queue;
-	uint32_t n;
-
-	if (head == NULL)
-		return;
-	for (n = 1, tail = head; tail->next != NULL; tail = tail->next)
-		n++;
-	txbuf_queue = srp->txbuf_push_queue;
-	mutex_enter(txbuf_queue->lock);
-	tail->next = txbuf_queue->head;
-	txbuf_queue->head = head;
-	txbuf_queue->count += n;
-	mutex_exit(txbuf_queue->lock);
-}
-
-/*
  * Send a message by copying it into a preallocated (and premapped) buffer
  */
 static void bge_send_copy(bge_t *bgep, sw_txbuf_t *txbuf, mblk_t *mp);
@@ -471,6 +450,182 @@ bge_send_copy(bge_t *bgep, sw_txbuf_t *txbuf, mblk_t *mp)
 		pbuf += mblen;
 		txbuf->copy_len += mblen;
 	}
+}
+
+/*
+ * Return a chain of tx buffers, linked through <next>, to the push queue
+ */
+static void
+bge_put_txbufs(send_ring_t *srp, bge_queue_item_t *head)
+{
+	bge_queue_item_t *tail;
+	bge_queue_t *txbuf_queue;
+	uint32_t n;
+
+	if (head == NULL)
+		return;
+	for (n = 1, tail = head; tail->next != NULL; tail = tail->next)
+		n++;
+	txbuf_queue = srp->txbuf_push_queue;
+	mutex_enter(txbuf_queue->lock);
+	tail->next = txbuf_queue->head;
+	txbuf_queue->head = head;
+	txbuf_queue->count += n;
+	mutex_exit(txbuf_queue->lock);
+}
+
+/*
+ * Get <n> tx buffers, linked through <next>, or none at all
+ */
+static bge_queue_item_t *
+bge_get_txbufs(bge_t *bgep, send_ring_t *srp, uint32_t n)
+{
+	bge_queue_item_t *head = NULL;
+	bge_queue_item_t *item;
+
+	while (n-- != 0) {
+		if ((item = bge_get_txbuf(bgep, srp)) == NULL) {
+			bge_put_txbufs(srp, head);
+			return (NULL);
+		}
+		item->next = head;
+		head = item;
+	}
+	return (head);
+}
+
+/*
+ * Copy an LSO message across a chain of tx buffers, filling each in turn.
+ * The headers all land in the first buffer.
+ */
+static void
+bge_send_copy_lso(bge_t *bgep, bge_queue_item_t *item, mblk_t *mp)
+{
+	sw_txbuf_t *txbuf;
+	sw_txbuf_t *prev = NULL;
+	mblk_t *bp;
+	uint8_t *src;
+	char *pbuf;
+	uint32_t mblen;
+	uint32_t room;
+	uint32_t n;
+
+	txbuf = item->item;
+	txbuf->copy_len = 0;
+	pbuf = DMA_VPTR(txbuf->buf);
+	room = bgep->chipid.snd_buff_size;
+	for (bp = mp; bp != NULL; bp = bp->b_cont) {
+		src = bp->b_rptr;
+		for (mblen = MBLKL(bp); mblen != 0; mblen -= n) {
+			if (room == 0) {
+				prev = txbuf;
+				item = item->next;
+				ASSERT(item != NULL);
+				txbuf = item->item;
+				txbuf->copy_len = 0;
+				pbuf = DMA_VPTR(txbuf->buf);
+				room = bgep->chipid.snd_buff_size;
+			}
+			n = MIN(mblen, room);
+			bcopy(src, pbuf, n);
+			src += n;
+			pbuf += n;
+			room -= n;
+			txbuf->copy_len += n;
+		}
+	}
+
+	/*
+	 * A split inside one buffer is handled by bge_send_bd_len().
+	 * Also avoid a short DMA read when the message barely crosses
+	 * a buffer boundary.  Move eight bytes from the full buffer.
+	 */
+	if (prev != NULL && txbuf->copy_len <= BGE_SEND_DMA_TAIL) {
+		char *last = DMA_VPTR(txbuf->buf);
+		char *prior = DMA_VPTR(prev->buf);
+
+		ASSERT(prev->copy_len == bgep->chipid.snd_buff_size);
+		prev->copy_len -= BGE_SEND_DMA_TAIL;
+		(void) memmove(last + BGE_SEND_DMA_TAIL, last, txbuf->copy_len);
+		bcopy(prior + prev->copy_len, last, BGE_SEND_DMA_TAIL);
+		txbuf->copy_len += BGE_SEND_DMA_TAIL;
+	}
+}
+
+/*
+ * Set up the headers of a TCP over IPv4 or IPv6 frame for hardware
+ * segmentation, and work out its BD <mss> and flags.  The chip takes the
+ * TCP checksum of the first segment from the headers, so it is cleared.
+ * For IPv4 the chip also takes the IP length, which is set for one
+ * segment, and the IP checksum, which is cleared.  The IPv6 payload
+ * length is left as the stack set it.  The stack sends no IPv6 extension
+ * headers with LSO, so a frame whose next header is not TCP is refused.
+ * Returns B_FALSE for a frame the chip cannot segment.
+ */
+static boolean_t
+bge_lso_setup(uint8_t *frame, uint32_t len, uint32_t total, uint32_t mss,
+    uint16_t *bd_mss, uint16_t *bd_flags)
+{
+	uint8_t *ip;
+	uint8_t *tcp;
+	uint32_t iphlen;
+	uint32_t tcphlen;
+	uint32_t hlen;
+	uint32_t iplen;
+	uint16_t type;
+
+	if (mss < BGE_LSO_MSS_MIN || mss > SBD_MSS_MAX ||
+	    len < sizeof (struct ether_header) + 20 + 20)
+		return (B_FALSE);
+
+	type = ntohs(((struct ether_header *)(void *)frame)->ether_type);
+	ip = frame + sizeof (struct ether_header);
+	switch (type) {
+	case ETHERTYPE_IP:
+		iphlen = (ip[0] & 0x0f) << 2;
+		if ((ip[0] >> 4) != IPV4_VERSION || iphlen < 20 ||
+		    ip[9] != IPPROTO_TCP)
+			return (B_FALSE);
+		break;
+	case ETHERTYPE_IPV6:
+		iphlen = sizeof (ip6_t);
+		if ((ip[0] >> 4) != 6 || ip[6] != IPPROTO_TCP)
+			return (B_FALSE);
+		break;
+	default:
+		return (B_FALSE);
+	}
+	if (len < sizeof (struct ether_header) + iphlen + 20)
+		return (B_FALSE);
+
+	tcp = ip + iphlen;
+	tcphlen = (tcp[12] >> 4) << 2;
+	if (tcphlen < 20 ||
+	    len < sizeof (struct ether_header) + iphlen + tcphlen)
+		return (B_FALSE);
+
+	/*
+	 * <len> is what is in the first buffer, which has to hold the
+	 * headers; <total> is the whole frame.  The chip is only to be given
+	 * what is worth segmenting: more TCP payload than one segment.
+	 */
+	if (total <= sizeof (struct ether_header) + iphlen + tcphlen ||
+	    total - (sizeof (struct ether_header) + iphlen + tcphlen) <= mss)
+		return (B_FALSE);
+
+	if (type == ETHERTYPE_IP) {
+		iplen = iphlen + tcphlen + mss;
+		ip[2] = iplen >> 8;
+		ip[3] = iplen & 0xff;
+		ip[10] = ip[11] = 0;
+	}
+	tcp[16] = tcp[17] = 0;
+
+	hlen = (iphlen + tcphlen) >> 2;
+	*bd_mss = SBD_MSS(mss, hlen);
+	*bd_flags = SBD_FLAG_HDRLEN(hlen) | SBD_FLAG_CPU_PRE_DMA |
+	    SBD_FLAG_CPU_POST_DMA;
+	return (B_TRUE);
 }
 
 /*
@@ -531,7 +686,9 @@ bge_send_serial(bge_t *bgep, send_ring_t *srp)
 	bge_status_t *bsp;
 	bge_sbd_t *hw_sbd_p;
 	bge_queue_item_t *txbuf_item;
+	bge_queue_item_t *next_item;
 	sw_txbuf_t *txbuf;
+	uint32_t addr_skip;
 
 	/*
 	 * Try to hold the tx lock:
@@ -564,11 +721,14 @@ start_tx:
 		 * longer than <dma_max>.
 		 */
 		ASSERT(pktp->txbuf_item != NULL);
-		txbuf = pktp->txbuf_item->item;
 		nbds = 0;
-		for (len = txbuf->copy_len; len != 0; len -= bdlen) {
-			bdlen = bge_send_bd_len(len, dma_max);
-			nbds++;
+		for (txbuf_item = pktp->txbuf_item; txbuf_item != NULL;
+		    txbuf_item = txbuf_item->next) {
+			txbuf = txbuf_item->item;
+			for (len = txbuf->copy_len; len != 0; len -= bdlen) {
+				bdlen = bge_send_bd_len(len, dma_max);
+				nbds++;
+			}
 		}
 
 		/*
@@ -593,57 +753,69 @@ start_tx:
 		 * Go straight to claiming our already-reserved places
 		 * on the train!
 		 */
-		txbuf_item = pktp->txbuf_item;
+		next_item = pktp->txbuf_item;
 		pktp->txbuf_item = NULL;
 		pktp->tx_ready = B_FALSE;
-
-		ASSERT(txbuf->copy_len != 0);
-		(void) ddi_dma_sync(txbuf->buf.dma_hdl,  0,
-		    txbuf->copy_len, DDI_DMA_SYNC_FORDEV);
 
 		/*
 		 * Setting hardware send buffer descriptors.  Every BD of
 		 * the packet gets the same flags, except that only the
-		 * last is marked PACKET_END.
+		 * last is marked PACKET_END.  An LSO packet gets the BD
+		 * flags and <mss> worked out by bge_lso_setup() instead of
+		 * the checksum and jumbo flags.
 		 */
+		txbuf = next_item->item;
 		flags = 0;
-		addr = txbuf->buf.cookie.dmac_laddress;
-		if (pktp->vlan_tci != 0) {
-			addr += VLAN_TAGSZ;
+		if (pktp->vlan_tci != 0)
 			flags |= SBD_FLAG_VLAN_TAG;
-		}
-		if (pktp->pflags & HCK_IPV4_HDRCKSUM)
-			flags |= SBD_FLAG_IP_CKSUM;
-		if (pktp->pflags & HCK_FULLCKSUM)
-			flags |= SBD_FLAG_TCP_UDP_CKSUM;
-		if (!(bgep->chipid.flags & CHIP_FLAG_NO_JUMBO) &&
-		    (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
-		     DEVICE_5725_SERIES_CHIPSETS(bgep) ||
-		     DEVICE_57765_SERIES_CHIPSETS(bgep)) &&
-		    (txbuf->copy_len > ETHERMAX + VLAN_TAGSZ))
-			flags |= SBD_FLAG_JMB_PKT;
-
-		for (len = txbuf->copy_len; len != 0; len -= bdlen) {
-			bdlen = bge_send_bd_len(len, dma_max);
-			ssbdp = &srp->sw_sbds[tx_next];
-			ASSERT(ssbdp->pbuf == NULL);
-			hw_sbd_p = DMA_VPTR(ssbdp->desc);
-			hw_sbd_p->flags = flags;
-			hw_sbd_p->host_buf_addr = addr;
-			hw_sbd_p->len = bdlen;
-			if (pktp->vlan_tci != 0)
-				hw_sbd_p->vlan_tci = pktp->vlan_tci;
-			addr += bdlen;
-			tx_next = NEXT(tx_next, srp->desc.nslots);
-			bdcount++;
+		if (pktp->lso_mss != 0) {
+			flags |= pktp->lso_flags;
+		} else {
+			if (pktp->pflags & HCK_IPV4_HDRCKSUM)
+				flags |= SBD_FLAG_IP_CKSUM;
+			if (pktp->pflags & HCK_FULLCKSUM)
+				flags |= SBD_FLAG_TCP_UDP_CKSUM;
+			if (!(bgep->chipid.flags & CHIP_FLAG_NO_JUMBO) &&
+			    (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
+			    DEVICE_5725_SERIES_CHIPSETS(bgep) ||
+			    DEVICE_57765_SERIES_CHIPSETS(bgep)) &&
+			    (txbuf->copy_len > ETHERMAX + VLAN_TAGSZ))
+				flags |= SBD_FLAG_JMB_PKT;
 		}
 
 		/*
-		 * The buffer stays with the last BD, so that it is not
-		 * recycled until the chip has read all of the packet.
+		 * Each buffer stays with its last BD, so that it is not
+		 * recycled until the chip has read it.  The first buffer
+		 * starts VLAN_TAGSZ bytes in if its tag was stripped.
 		 */
+		addr_skip = (pktp->vlan_tci != 0) ? VLAN_TAGSZ : 0;
+		while ((txbuf_item = next_item) != NULL) {
+			next_item = txbuf_item->next;
+			txbuf_item->next = NULL;
+			txbuf = txbuf_item->item;
+			ASSERT(txbuf->copy_len != 0);
+			(void) ddi_dma_sync(txbuf->buf.dma_hdl, 0,
+			    txbuf->copy_len + addr_skip, DDI_DMA_SYNC_FORDEV);
+			addr = txbuf->buf.cookie.dmac_laddress + addr_skip;
+			addr_skip = 0;
+			for (len = txbuf->copy_len; len != 0; len -= bdlen) {
+				bdlen = bge_send_bd_len(len, dma_max);
+				ssbdp = &srp->sw_sbds[tx_next];
+				ASSERT(ssbdp->pbuf == NULL);
+				hw_sbd_p = DMA_VPTR(ssbdp->desc);
+				hw_sbd_p->flags = flags;
+				hw_sbd_p->host_buf_addr = addr;
+				hw_sbd_p->len = bdlen;
+				hw_sbd_p->mss = pktp->lso_mss;
+				if (pktp->vlan_tci != 0)
+					hw_sbd_p->vlan_tci = pktp->vlan_tci;
+				addr += bdlen;
+				tx_next = NEXT(tx_next, srp->desc.nslots);
+				bdcount++;
+			}
+			ssbdp->pbuf = txbuf_item;
+		}
 		hw_sbd_p->flags |= SBD_FLAG_PACKET_END;
-		ssbdp->pbuf = txbuf_item;
 
 		txfill_next = NEXT(txfill_next, BGE_SEND_BUF_MAX);
 	}
@@ -688,14 +860,29 @@ bge_ring_tx(void *arg, mblk_t *mp)
 	uint64_t pkt_slot;
 	uint16_t vlan_tci;
 	uint32_t pflags;
+	uint32_t mss;
+	uint32_t lsoflags;
+	uint32_t nbufs;
+	uint16_t bd_mss;
+	uint16_t bd_flags;
 	char *pbuf;
 
 	ASSERT(mp->b_next == NULL);
 
 	/*
-	 * Get a s/w tx buffer first
+	 * An LSO message is longer than one buffer: it is copied across
+	 * as many as it needs.
 	 */
-	txbuf_item = bge_get_txbuf(bgep, srp);
+	mac_lso_get(mp, &mss, &lsoflags);
+	if (!(lsoflags & HW_LSO) || !bgep->lso_enabled)
+		lsoflags = 0;
+	nbufs = (lsoflags != 0) ?
+	    howmany(msgdsize(mp), bgep->chipid.snd_buff_size) : 1;
+
+	/*
+	 * Get the s/w tx buffers first
+	 */
+	txbuf_item = bge_get_txbufs(bgep, srp, nbufs);
 	if (txbuf_item == NULL) {
 		/* no tx buffer available */
 		srp->tx_nobuf++;
@@ -705,10 +892,13 @@ bge_ring_tx(void *arg, mblk_t *mp)
 	}
 
 	/*
-	 * Copy all mp fragments to the pkt buffer
+	 * Copy all mp fragments to the pkt buffer(s)
 	 */
 	txbuf = txbuf_item->item;
-	bge_send_copy(bgep, txbuf, mp);
+	if (lsoflags != 0)
+		bge_send_copy_lso(bgep, txbuf_item, mp);
+	else
+		bge_send_copy(bgep, txbuf, mp);
 
 	/*
 	 * Determine if the packet is VLAN tagged.
@@ -726,33 +916,52 @@ bge_ring_tx(void *arg, mblk_t *mp)
 		vlan_tci = 0;
 
 	/*
-	 * Retrieve checksum offloading info.
+	 * Set up an LSO frame for the chip to segment.  The chip checksums
+	 * every segment, so the checksum offload flags do not apply.  A
+	 * frame that the chip cannot segment is dropped.
 	 */
-	mac_hcksum_get(mp, NULL, NULL, NULL, NULL, &pflags);
-	if ((pflags & HCK_FULLCKSUM) &&
-	    ntohs(((struct ether_header *)(void *)pbuf)->ether_type) ==
-	    ETHERTYPE_IPV6) {
-		switch (bge_tx_cksum_v6(mp, (uint8_t *)pbuf,
-		    txbuf->copy_len)) {
-		case BGE_CKSUM_DONE:
-			pflags &= ~HCK_FULLCKSUM;
-			break;
-		case BGE_CKSUM_FAIL:
+	bd_mss = bd_flags = 0;
+	pflags = 0;
+	if (lsoflags != 0) {
+		if (!bge_lso_setup((uint8_t *)pbuf, txbuf->copy_len,
+		    msgdsize(mp) - (vlan_tci != 0 ? VLAN_TAGSZ : 0), mss,
+		    &bd_mss, &bd_flags)) {
 			bge_put_txbufs(srp, txbuf_item);
-			srp->tx_cksum_drop++;
+			srp->tx_lso_drop++;
 			freemsg(mp);
 			return (NULL);
-		default:
-			break;
 		}
-	}
+		srp->tx_lso++;
+	} else {
+		/*
+		 * Retrieve checksum offloading info.
+		 */
+		mac_hcksum_get(mp, NULL, NULL, NULL, NULL, &pflags);
+		if ((pflags & HCK_FULLCKSUM) &&
+		    ntohs(((struct ether_header *)(void *)pbuf)->ether_type) ==
+		    ETHERTYPE_IPV6) {
+			switch (bge_tx_cksum_v6(mp, (uint8_t *)pbuf,
+			    txbuf->copy_len)) {
+			case BGE_CKSUM_DONE:
+				pflags &= ~HCK_FULLCKSUM;
+				break;
+			case BGE_CKSUM_FAIL:
+				bge_put_txbufs(srp, txbuf_item);
+				srp->tx_cksum_drop++;
+				freemsg(mp);
+				return (NULL);
+			default:
+				break;
+			}
+		}
 
-	/*
-	 * Calculate pseudo checksum if needed.
-	 */
-	if ((pflags & HCK_FULLCKSUM) &&
-	    (bgep->chipid.flags & CHIP_FLAG_PARTIAL_CSUM))
-		bge_pseudo_cksum((uint8_t *)pbuf);
+		/*
+		 * Calculate pseudo checksum if needed.
+		 */
+		if ((pflags & HCK_FULLCKSUM) &&
+		    (bgep->chipid.flags & CHIP_FLAG_PARTIAL_CSUM))
+			bge_pseudo_cksum((uint8_t *)pbuf);
+	}
 
 	/*
 	 * Packet buffer is ready to send: get and fill pkt info
@@ -761,6 +970,8 @@ bge_ring_tx(void *arg, mblk_t *mp)
 	pktp = &srp->pktp[pkt_slot];
 	ASSERT(pktp->txbuf_item == NULL);
 	pktp->txbuf_item = txbuf_item;
+	pktp->lso_mss = bd_mss;
+	pktp->lso_flags = bd_flags;
 	pktp->vlan_tci = vlan_tci;
 	pktp->pflags = pflags;
 	atomic_inc_64(&srp->tx_flow);

@@ -1818,6 +1818,18 @@ bge_m_getcapab(void *arg, mac_capab_t cap, void *cap_data)
 		cap_rings->mr_gget = bge_fill_group;
 		break;
 
+	case MAC_CAPAB_LSO: {
+		mac_capab_lso_t *cap_lso = cap_data;
+
+		if (!bgep->lso_enabled)
+			return (B_FALSE);
+		cap_lso->lso_flags = LSO_TX_BASIC_TCP_IPV4 |
+		    LSO_TX_BASIC_TCP_IPV6;
+		cap_lso->lso_basic_tcp_ipv4.lso_max = BGE_LSO_MAXLEN;
+		cap_lso->lso_basic_tcp_ipv6.lso_max = BGE_LSO_MAXLEN;
+		break;
+	}
+
 	case MAC_CAPAB_LED: {
 		mac_capab_led_t *cap_led = cap_data;
 
@@ -3863,6 +3875,16 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_LOST);
 		goto attach_fail;
 	}
+
+	/*
+	 * Hardware TCP segmentation, on the 5717 family only.  It does not
+	 * work on the 5719 A0.  The 5725 family corrupts segments whose
+	 * buffers come within MSS bytes of a 4 GB boundary, so it is left
+	 * out until the send path can avoid those buffers.
+	 */
+	bgep->lso_enabled = bge_lso_enable &&
+	    DEVICE_5717_SERIES_CHIPSETS(bgep) &&
+	    CHIP_ASIC_REV_PROD_ID(bgep) != CHIP_ASIC_REV_5719_A0;
 
 	err = ddi_prop_lookup_int_array(DDI_DEV_T_ANY, bgep->devinfo,
 	    0, "reg", &props, &numProps);

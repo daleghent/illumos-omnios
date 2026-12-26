@@ -59,6 +59,12 @@ boolean_t bge_enable_msi = B_TRUE;
 boolean_t bge_relaxed_ordering = B_TRUE;
 
 /*
+ * Hardware TCP segmentation (LSO) tunable, read at attach.  Set it to
+ * B_FALSE in /etc/system to have the stack segment instead.
+ */
+boolean_t bge_lso_enable = B_TRUE;
+
+/*
  * Patchable globals:
  *
  *	bge_autorecover
@@ -4988,6 +4994,14 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	if (bgep->chipid.device == DEVICE_ID_5717 ||
 	    bgep->chipid.device == DEVICE_ID_5718)
 		regval |= RDMA_MODE_MULT_DMA_RD_DIS;
+	if (bgep->lso_enabled) {
+		/*
+		 * LSO reads whole large frames: ask for the long read DMA
+		 * bursts that it needs on PCIe, along with the TSO enables.
+		 */
+		regval |= RDMA_MODE_TSO4_ENABLE | RDMA_MODE_TSO6_ENABLE |
+		    RDMA_MODE_FIFO_LONG_BURST;
+	}
 	if (!bge_chip_enable_engine(bgep, READ_DMA_MODE_REG, regval))
 		retval = DDI_FAILURE;
 
@@ -5011,7 +5025,8 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	if (!bge_chip_enable_engine(bgep, RCV_DATA_BD_INITIATOR_MODE_REG,
 	    RCV_DATA_BD_ILL_RING_ATTN))
 		retval = DDI_FAILURE;
-	if (!bge_chip_enable_engine(bgep, SEND_DATA_INITIATOR_MODE_REG, 0))
+	if (!bge_chip_enable_engine(bgep, SEND_DATA_INITIATOR_MODE_REG,
+	    bgep->lso_enabled ? SEND_DATA_INITIATOR_HW_LSO : 0))
 		retval = DDI_FAILURE;
 	if (!bge_chip_enable_engine(bgep, SEND_BD_INITIATOR_MODE_REG,
 	    STATE_MACHINE_ATTN_ENABLE_BIT))
