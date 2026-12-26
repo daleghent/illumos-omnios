@@ -602,6 +602,10 @@ typedef struct send_ring {
 	sw_sbd_t		*sw_sbds;	/* software descriptors	*/
 	uint64_t		mac_resid;	/* special per resource id */
 	uint64_t		pushed_bytes;
+	mac_ring_handle_t	ring_handle;	/* (const) MAC ring	*/
+	boolean_t		tx_resched_needed;
+	uint64_t		tx_pkts;	/* packets queued	*/
+	uint64_t		tx_bytes;	/* bytes queued		*/
 } send_ring_t;					/* 0x100 (256) bytes	*/
 
 typedef struct {
@@ -1301,6 +1305,7 @@ void bge_fini_kstats(bge_t *bgep);
 int bge_m_stat(void *arg, uint_t stat, uint64_t *val);
 void bge_stats_reg_update(bge_t *bgep);
 int bge_rx_ring_stat(mac_ring_driver_t, uint_t, uint64_t *);
+int bge_tx_ring_stat(mac_ring_driver_t, uint_t, uint64_t *);
 
 /* bge_log.c */
 #if	BGE_DEBUGGING
@@ -1349,6 +1354,7 @@ void bge_receive(bge_t *bgep, bge_status_t *bsp);
 /* bge_send.c */
 mblk_t *bge_m_tx(void *arg, mblk_t *mp);
 mblk_t *bge_ring_tx(void *arg, mblk_t *mp);
+mblk_t *bge_ring_tx_mac(void *arg, mblk_t *mp);
 boolean_t bge_recycle(bge_t *bgep, bge_status_t *bsp);
 uint_t bge_send_drain(caddr_t arg);
 

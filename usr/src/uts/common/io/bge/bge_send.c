@@ -190,7 +190,7 @@ bge_recycle_ring(bge_t *bgep, send_ring_t *srp)
 		srp->txbuf_pop_queue = txbuf_queue;
 	}
 
-	if (srp->tx_flow != 0 || bgep->tx_resched_needed)
+	if (srp->tx_flow != 0 || srp->tx_resched_needed)
 		ddi_trigger_softintr(bgep->drain_id);
 
 	return (B_TRUE);
@@ -903,6 +903,7 @@ bge_ring_tx(void *arg, mblk_t *mp)
 	if (txbuf_item == NULL) {
 		/* no tx buffer available */
 		srp->tx_nobuf++;
+		srp->tx_resched_needed = B_TRUE;
 		bgep->tx_resched_needed = B_TRUE;
 		bge_send_serial(bgep, srp);
 		return (mp);
@@ -1008,6 +1009,8 @@ bge_ring_tx(void *arg, mblk_t *mp)
 	bge_send_serial(bgep, srp);
 
 	srp->pushed_bytes += MBLKL(mp);
+	srp->tx_pkts++;
+	srp->tx_bytes += msgdsize(mp);
 
 	/*
 	 * We've copied the contents, the message can be freed right away
@@ -1039,15 +1042,60 @@ bge_send_drain(caddr_t arg)
 	srp = &bgep->send[ring];
 	bge_send_serial(bgep, srp);
 
-	if (bgep->tx_resched_needed &&
+	/*
+	 * Restart transmit on the ring the MAC layer knows, or on the
+	 * whole device if the ring was not registered.
+	 */
+	if (srp->tx_resched_needed &&
 	    (srp->tx_flow < srp->tx_buffers_low) &&
 	    (bgep->bge_mac_state == BGE_MAC_STARTED)) {
-		mac_tx_update(bgep->mh);
+		srp->tx_resched_needed = B_FALSE;
 		bgep->tx_resched_needed = B_FALSE;
+		if (srp->ring_handle != NULL)
+			mac_tx_ring_update(bgep->mh, srp->ring_handle);
+		else
+			mac_tx_update(bgep->mh);
 		bgep->tx_resched++;
 	}
 
 	return (DDI_INTR_CLAIMED);
+}
+
+/*
+ * bge_ring_tx_mac() - send a chain of packets on the transmit ring
+ * registered with the MAC layer
+ */
+mblk_t *
+bge_ring_tx_mac(void *arg, mblk_t *mp)
+{
+	send_ring_t *srp = arg;
+	bge_t *bgep = srp->bgep;
+	mblk_t *next;
+
+	ASSERT(mp != NULL);
+
+	rw_enter(bgep->errlock, RW_READER);
+	if ((bgep->bge_mac_state != BGE_MAC_STARTED) ||
+	    (bgep->bge_chip_state != BGE_CHIP_RUNNING) ||
+	    !(bgep->param_link_up)) {
+		freemsgchain(mp);
+		mp = NULL;
+	}
+
+	while (mp != NULL) {
+		next = mp->b_next;
+		mp->b_next = NULL;
+
+		if ((mp = bge_ring_tx(srp, mp)) != NULL) {
+			mp->b_next = next;
+			break;
+		}
+
+		mp = next;
+	}
+	rw_exit(bgep->errlock);
+
+	return (mp);
 }
 
 /*

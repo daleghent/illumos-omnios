@@ -1752,7 +1752,28 @@ bge_fill_ring(void *arg, mac_ring_type_t rtype, const int rg_index,
 
 		break;
 	}
-	case MAC_RING_TYPE_TX:
+	case MAC_RING_TYPE_TX: {
+		send_ring_t *tx_ring;
+
+		ASSERT(rg_index == -1 && index == 0);
+		tx_ring = &bgep->send[0];
+		tx_ring->ring_handle = rh;
+
+		infop->mri_driver = (mac_ring_driver_t)tx_ring;
+		infop->mri_start = NULL;
+		infop->mri_stop = NULL;
+		infop->mri_tx = bge_ring_tx_mac;
+		infop->mri_stat = bge_tx_ring_stat;
+
+		/*
+		 * With MSI-X, send completions come on vector 0, which
+		 * otherwise carries only link and error events.
+		 */
+		mintr = &infop->mri_intr;
+		if (bgep->intr_type == DDI_INTR_TYPE_MSIX)
+			mintr->mi_ddi_handle = bgep->htable[0];
+		break;
+	}
 	default:
 		ASSERT(0);
 		break;
@@ -1861,11 +1882,22 @@ bge_m_getcapab(void *arg, mac_capab_t cap, void *cap_data)
 	case MAC_CAPAB_RINGS:
 		cap_rings = (mac_capab_rings_t *)cap_data;
 
-		/* Temporarily disable multiple tx rings. */
+		cap_rings->mr_group_type = MAC_GROUP_TYPE_STATIC;
+
+		/*
+		 * The driver sends on one ring only (ring 0), which is
+		 * offered ungrouped.
+		 */
+		if (cap_rings->mr_type == MAC_RING_TYPE_TX) {
+			cap_rings->mr_rnum = 1;
+			cap_rings->mr_gnum = 0;
+			cap_rings->mr_rget = bge_fill_ring;
+			cap_rings->mr_gget = NULL;
+			break;
+		}
 		if (cap_rings->mr_type != MAC_RING_TYPE_RX)
 			return (B_FALSE);
 
-		cap_rings->mr_group_type = MAC_GROUP_TYPE_STATIC;
 		if (bgep->rss_enabled) {
 			cap_rings->mr_rnum = bgep->chipid.rx_rings;
 			cap_rings->mr_gnum = 1;

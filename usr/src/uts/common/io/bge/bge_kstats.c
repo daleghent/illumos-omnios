@@ -1224,3 +1224,28 @@ bge_rx_ring_stat(mac_ring_driver_t rh, uint_t stat, uint64_t *val)
 
 	return (0);
 }
+
+/*
+ * Report transmit ring statistics.
+ */
+int
+bge_tx_ring_stat(mac_ring_driver_t rh, uint_t stat, uint64_t *val)
+{
+	send_ring_t *tx_ring = (send_ring_t *)rh;
+
+	switch (stat) {
+	case MAC_STAT_OBYTES:
+		*val = tx_ring->tx_bytes;
+		break;
+
+	case MAC_STAT_OPACKETS:
+		*val = tx_ring->tx_pkts;
+		break;
+
+	default:
+		*val = 0;
+		return (ENOTSUP);
+	}
+
+	return (0);
+}
