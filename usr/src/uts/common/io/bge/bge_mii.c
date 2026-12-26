@@ -169,12 +169,12 @@ bge_phy_dsp_begin(bge_t *bgep)
 
 	if (bge_mii_hold(bgep) != 0)
 		return (B_FALSE);
-	if (bge_mii_get16_st(bgep, MII_AUX_CONTROL, &val) != 0) {
+	if (bge_mii_get16_st(bgep, MII_AUX_CONTROL, &val) != 0 ||
+	    bge_mii_put16_st(bgep, MII_AUX_CONTROL,
+	    val | MII_AUX_CTRL_SMDSP_ENA | MII_AUX_CTRL_TX_6DB) != 0) {
 		bge_mii_release(bgep);
 		return (B_FALSE);
 	}
-	bge_mii_put16(bgep, MII_AUX_CONTROL,
-	    (val | MII_AUX_CTRL_SMDSP_ENA | MII_AUX_CTRL_TX_6DB));
 	return (B_TRUE);
 }
 
@@ -272,10 +272,12 @@ bge_phy_reset(bge_t *bgep)
 	/*
 	 * Set the PHY RESET bit, then wait up to 5 ms for it to self-clear
 	 */
-	bge_mii_put16(bgep, MII_CONTROL, MII_CONTROL_RESET);
+	if (bge_mii_put16_st(bgep, MII_CONTROL, MII_CONTROL_RESET) != 0)
+		return (B_FALSE);
 	for (count = 0; ++count < 1000; ) {
 		drv_usecwait(5);
-		control = bge_mii_get16(bgep, MII_CONTROL);
+		if (bge_mii_get16_st(bgep, MII_CONTROL, &control) != 0)
+			return (B_FALSE);
 		if (BIC(control, MII_CONTROL_RESET))
 			return (B_TRUE);
 	}
@@ -315,14 +317,19 @@ bge_phy_powerdown(bge_t *bgep)
  * undocumented registers & values are all about ...
  */
 
-static void
+static boolean_t
 bge_phy_macro_wait(bge_t *bgep)
 {
 	uint_t count;
+	uint16_t status;
 
-	for (count = 100; --count; )
-		if ((bge_mii_get16(bgep, 0x16) & 0x1000) == 0)
-			break;
+	for (count = 100; --count; ) {
+		if (bge_mii_get16_st(bgep, 0x16, &status) != 0)
+			return (B_FALSE);
+		if ((status & 0x1000) == 0)
+			return (B_TRUE);
+	}
+	return (B_FALSE);
 }
 
 /*
@@ -367,10 +374,11 @@ static struct {
 /*
  * Check whether the PHY has locked up after a RESET.
  *
- * Returns TRUE if it did, FALSE is it's OK ;-)
+ * A pattern mismatch means the PHY is wedged.  Distinguish that
+ * from a failed transaction or an unfinished macro operation.
  */
-static boolean_t
-bge_phy_locked_up(bge_t *bgep)
+static int
+bge_phy_check_taps(bge_t *bgep)
 {
 	uint16_t dataLo;
 	uint16_t dataHi;
@@ -383,43 +391,50 @@ bge_phy_locked_up(bge_t *bgep)
 	 */
 	for (chan = 0; chan < N_CHANNELS; ++chan) {
 		/* Select channel and set TAP index to 0 */
-		bge_mii_put16(bgep, 0x17, (chan << 13) | 0x0200);
-		/* Freeze filter again just to be safe */
-		bge_mii_put16(bgep, 0x16, 0x0002);
+		if (bge_mii_put16_st(bgep, 0x17, (chan << 13) | 0x0200) != 0 ||
+		    bge_mii_put16_st(bgep, 0x16, 0x0002) != 0)
+			return (EIO);
 
 		/*
 		 * Write fixed pattern to the RAM, 3 TAPs for
 		 * each channel, each TAP have 2 WORDs (LO/HI)
 		 */
 		for (tap = 0; tap < N_TAPS; ++tap) {
-			bge_mii_put16(bgep, 0x15, tap_data[chan][tap].lo);
-			bge_mii_put16(bgep, 0x15, tap_data[chan][tap].hi);
+			if (bge_mii_put16_st(bgep, 0x15,
+			    tap_data[chan][tap].lo) != 0 ||
+			    bge_mii_put16_st(bgep, 0x15,
+			    tap_data[chan][tap].hi) != 0)
+				return (EIO);
 		}
 
 		/*
 		 * Active PHY's Macro operation to write DFE
 		 * TAP from RAM, and wait for Macro to complete.
 		 */
-		bge_mii_put16(bgep, 0x16, 0x0202);
-		bge_phy_macro_wait(bgep);
+		if (bge_mii_put16_st(bgep, 0x16, 0x0202) != 0 ||
+		    !bge_phy_macro_wait(bgep))
+			return (EIO);
 
 		/*
 		 * Done with write phase, now begin read phase.
 		 */
 
 		/* Select channel and set TAP index to 0 */
-		bge_mii_put16(bgep, 0x17, (chan << 13) | 0x0200);
+		if (bge_mii_put16_st(bgep, 0x17, (chan << 13) | 0x0200) != 0)
+			return (EIO);
 
 		/*
 		 * Active PHY's Macro operation to load DFE
 		 * TAP to RAM, and wait for Macro to complete
 		 */
-		bge_mii_put16(bgep, 0x16, 0x0082);
-		bge_phy_macro_wait(bgep);
+		if (bge_mii_put16_st(bgep, 0x16, 0x0082) != 0 ||
+		    !bge_phy_macro_wait(bgep))
+			return (EIO);
 
 		/* Enable "pre-fetch" */
-		bge_mii_put16(bgep, 0x16, 0x0802);
-		bge_phy_macro_wait(bgep);
+		if (bge_mii_put16_st(bgep, 0x16, 0x0802) != 0 ||
+		    !bge_phy_macro_wait(bgep))
+			return (EIO);
 
 		/*
 		 * Read back the TAP values.  3 TAPs for each
@@ -431,126 +446,121 @@ bge_phy_locked_up(bge_t *bgep)
 			 * For DFE TAP, the HI word contains 6 bits,
 			 * LO word contains 15 bits
 			 */
-			dataLo = bge_mii_get16(bgep, 0x15) & 0x7fff;
-			dataHi = bge_mii_get16(bgep, 0x15) & 0x003f;
-			bge_phy_macro_wait(bgep);
+			if (bge_mii_get16_st(bgep, 0x15, &dataLo) != 0 ||
+			    bge_mii_get16_st(bgep, 0x15, &dataHi) != 0 ||
+			    !bge_phy_macro_wait(bgep))
+				return (EIO);
+			dataLo &= 0x7fff;
+			dataHi &= 0x003f;
 
 			/*
 			 * Check if what we wrote is what we read back.
 			 * If failed, then the PHY is locked up, we need
 			 * to do PHY reset again
 			 */
-			if (dataLo != tap_data[chan][tap].lo)
-				return (B_TRUE);	/* wedged!	*/
-
-			if (dataHi != tap_data[chan][tap].hi)
-				return (B_TRUE);	/* wedged!	*/
+			if (dataLo != tap_data[chan][tap].lo ||
+			    dataHi != tap_data[chan][tap].hi)
+				return (EBUSY);
 		}
 	}
 
-	/*
-	 * The PHY isn't locked up ;-)
-	 */
-	return (B_FALSE);
+	return (0);
 }
 
 /*
- * Special-case code to reset the PHY on the 5702/5703/5704C/5705/5782.
- * Tries up to 5 times to recover from failure to reset or PHY lockup.
- *
- * Returns TRUE on success, FALSE if there's an unrecoverable problem
+ * The PHY grant covers the entire TAP test.  Unwind only the stages
+ * reached, and never use the result of a failed read as register data.
+ */
+static int
+bge_phy_test(bge_t *bgep)
+{
+	uint16_t extctrl, gigctrl, current;
+	int error = EIO;
+
+	if (bge_mii_get16_st(bgep, 0x10, &extctrl) != 0)
+		return (EIO);
+
+	/* Disable the transmitter and interrupts, then force 1000 FDX. */
+	if (bge_mii_put16_st(bgep, 0x10, extctrl | 0x3000) != 0 ||
+	    bge_mii_put16_st(bgep, 0x0, 0x0140) != 0 ||
+	    bge_mii_get16_st(bgep, 0x9, &gigctrl) != 0)
+		goto enable;
+
+	/* Force master mode and enable the DSP clock (ADC workaround). */
+	if (bge_mii_put16_st(bgep, 0x9, 0x1800) != 0)
+		goto restore;
+	if (bge_mii_put16_st(bgep, 0x18, 0x0c00) != 0 ||
+	    bge_mii_put16_st(bgep, 0x17, 0x201f) != 0 ||
+	    bge_mii_put16_st(bgep, 0x15, 0x2aaa) != 0 ||
+	    bge_mii_put16_st(bgep, 0x17, 0x000a) != 0 ||
+	    bge_mii_put16_st(bgep, 0x15, 0x0323) != 0)	/* Gamma */
+		goto clock;
+
+	/* Block PHY control access for the test. */
+	if (bge_mii_put16_st(bgep, 0x17, 0x8005) == 0 &&
+	    bge_mii_put16_st(bgep, 0x15, 0x0800) == 0)
+		error = bge_phy_check_taps(bgep);
+
+	/*
+	 * Keep trying independent cleanup steps after a failure.  Each
+	 * indirect data write requires a successful address selection.
+	 */
+	if (bge_mii_put16_st(bgep, 0x17, 0x8005) != 0 ||
+	    bge_mii_put16_st(bgep, 0x15, 0x0000) != 0)
+		error = EIO;
+	if (bge_mii_put16_st(bgep, 0x17, 0x8200) != 0 ||
+	    bge_mii_put16_st(bgep, 0x16, 0x0000) != 0)
+		error = EIO;
+clock:
+	if (bge_mii_put16_st(bgep, 0x18, 0x0400) != 0)
+		error = EIO;
+restore:
+	if (bge_mii_put16_st(bgep, 0x9, gigctrl) != 0)
+		error = EIO;
+enable:
+	if (bge_mii_get16_st(bgep, 0x10, &current) != 0) {
+		current = extctrl;
+		error = EIO;
+	}
+	if (bge_mii_put16_st(bgep, 0x10, current & ~0x3000) != 0)
+		error = EIO;
+	return (error);
+}
+
+/*
+ * Retry a failed reset or a wedged PHY up to five times.
  */
 static boolean_t
 bge_phy_reset_and_check(bge_t *bgep)
 {
-	boolean_t reset_success;
-	boolean_t phy_locked;
-	uint16_t extctrl;
-	uint16_t gigctrl;
 	uint_t retries;
+	int error = EIO;
 
 	for (retries = 0; retries < 5; ++retries) {
-		/* Issue a phy reset, and wait for reset to complete */
-		/* Assuming reset is successful first */
-		reset_success = bge_phy_reset(bgep);
-
-		/*
-		 * Now go check the DFE TAPs to see if locked up, but
-		 * first, we need to set up PHY so we can read DFE
-		 * TAPs.
-		 */
-
-		/*
-		 * Disable Transmitter and Interrupt, while we play
-		 * with the PHY registers, so the link partner won't
-		 * see any strange data and the Driver won't see any
-		 * interrupts.
-		 */
-		extctrl = bge_mii_get16(bgep, 0x10);
-		bge_mii_put16(bgep, 0x10, extctrl | 0x3000);
-
-		/* Setup Full-Duplex, 1000 mbps */
-		bge_mii_put16(bgep, 0x0, 0x0140);
-
-		/* Set to Master mode */
-		gigctrl = bge_mii_get16(bgep, 0x9);
-		bge_mii_put16(bgep, 0x9, 0x1800);
-
-		/* Enable SM_DSP_CLOCK & 6dB */
-		bge_mii_put16(bgep, 0x18, 0x0c00);	/* "the ADC fix" */
-
-		/* Work-arounds */
-		bge_mii_put16(bgep, 0x17, 0x201f);
-		bge_mii_put16(bgep, 0x15, 0x2aaa);
-
-		/* More workarounds */
-		bge_mii_put16(bgep, 0x17, 0x000a);
-		bge_mii_put16(bgep, 0x15, 0x0323);	/* "the Gamma fix" */
-
-		/* Blocks the PHY control access */
-		bge_mii_put16(bgep, 0x17, 0x8005);
-		bge_mii_put16(bgep, 0x15, 0x0800);
-
-		/* Test whether PHY locked up ;-( */
-		phy_locked = bge_phy_locked_up(bgep);
-		if (reset_success && !phy_locked)
-			break;
-
-		/*
-		 * Some problem here ... log it & retry
-		 */
-		if (!reset_success)
+		if (!bge_phy_reset(bgep)) {
+			error = EIO;
 			BGE_REPORT((bgep, "PHY didn't reset!"));
-		if (phy_locked)
-			BGE_REPORT((bgep, "PHY locked up!"));
+			continue;
+		}
+		if (bge_mii_hold(bgep) != 0) {
+			error = EIO;
+			break;
+		}
+		error = bge_phy_test(bgep);
+		bge_mii_release(bgep);
+		if (error != EBUSY)
+			break;
+		BGE_REPORT((bgep, "PHY locked up!"));
 	}
-
-	/* Remove block phy control */
-	bge_mii_put16(bgep, 0x17, 0x8005);
-	bge_mii_put16(bgep, 0x15, 0x0000);
-
-	/* Unfreeze DFE TAP filter for all channels */
-	bge_mii_put16(bgep, 0x17, 0x8200);
-	bge_mii_put16(bgep, 0x16, 0x0000);
-
-	/* Restore PHY back to operating state */
-	bge_mii_put16(bgep, 0x18, 0x0400);
-
-	/* Restore 1000BASE-T Control Register */
-	bge_mii_put16(bgep, 0x9, gigctrl);
-
-	/* Enable transmitter and interrupt */
-	extctrl = bge_mii_get16(bgep, 0x10);
-	bge_mii_put16(bgep, 0x10, extctrl & ~0x3000);
 
 	if (DEVICE_5906_SERIES_CHIPSETS(bgep))
 		(void) bge_adj_volt_5906(bgep);
 
-	if (!reset_success)
-		bge_fm_ereport(bgep, DDI_FM_DEVICE_NO_RESPONSE);
-	else if (phy_locked)
+	if (error == EBUSY)
 		bge_fm_ereport(bgep, DDI_FM_DEVICE_INVAL_STATE);
-	return (reset_success && !phy_locked);
+	else if (error != 0)
+		bge_fm_ereport(bgep, DDI_FM_DEVICE_NO_RESPONSE);
+	return (error == 0);
 }
 
 static void
@@ -647,15 +657,19 @@ bge_restart_copper(bge_t *bgep, boolean_t powerdown)
 
 	if (!(bgep->chipid.flags & CHIP_FLAG_NO_JUMBO) &&
 	    (bgep->chipid.default_mtu > BGE_DEFAULT_MTU)) {
-		/* Set the GMII Fifo Elasticity to high latency */
-		extctrl = bge_mii_get16(bgep, 0x10);
-		bge_mii_put16(bgep, 0x10, extctrl | 0x1);
-
-		/* Allow reception of extended length packets */
-		bge_mii_put16(bgep, MII_AUX_CONTROL, 0x0007);
-		auxctrl = bge_mii_get16(bgep, MII_AUX_CONTROL);
-		auxctrl |= 0x4000;
-		bge_mii_put16(bgep, MII_AUX_CONTROL, auxctrl);
+		/* Keep the shadow selection and its update under one grant. */
+		if (bge_mii_hold(bgep) != 0)
+			return (DDI_FAILURE);
+		if (bge_mii_get16_st(bgep, 0x10, &extctrl) != 0 ||
+		    bge_mii_put16_st(bgep, 0x10, extctrl | 1) != 0 ||
+		    bge_mii_put16_st(bgep, MII_AUX_CONTROL, 0x0007) != 0 ||
+		    bge_mii_get16_st(bgep, MII_AUX_CONTROL, &auxctrl) != 0 ||
+		    bge_mii_put16_st(bgep, MII_AUX_CONTROL,
+		    auxctrl | 0x4000) != 0) {
+			bge_mii_release(bgep);
+			return (DDI_FAILURE);
+		}
+		bge_mii_release(bgep);
 	}
 
 	/*
@@ -675,7 +689,8 @@ bge_restart_copper(bge_t *bgep, boolean_t powerdown)
 	 */
 	for (i = 0; i < 100; i++) {
 		drv_usecwait(40);
-		phy_status = bge_mii_get16(bgep, MII_STATUS);
+		if (bge_mii_get16_st(bgep, MII_STATUS, &phy_status) != 0)
+			return (DDI_FAILURE);
 	}
 	BGE_DEBUG(("bge_restart_copper: status 0x%x", phy_status));
 
@@ -768,18 +783,23 @@ bge_eee_init(bge_t * bgep)
 	    EEE_DEBOUNCE_T2_APE_TX_2047US | EEE_DEBOUNCE_T2_TXIDXEQ_2047US);
 }
 
-void
+/*
+ * Set the EEE advertisement and the PHY settings that go with it.
+ * Returns 0, or an error if any of them could not be written.
+ */
+int
 bge_eee_autoneg(bge_t * bgep, boolean_t adv_100fdx, boolean_t adv_1000fdx)
 {
 	uint32_t val;
 	uint16_t mii_val;
+	int err;
 
 	BGE_TRACE(("bge_eee_autoneg($%p)", (void *)bgep));
 
 	ASSERT(mutex_owned(bgep->genlock));
 
 	if (!bge_eee_cap(bgep)) {
-		return;
+		return (0);
 	}
 
 	/* Disable LPI Requests */
@@ -788,8 +808,8 @@ bge_eee_autoneg(bge_t * bgep, boolean_t adv_100fdx, boolean_t adv_1000fdx)
 	bge_reg_put32(bgep, EEE_MODE_REG, val);
 
 	if (!bge_phy_dsp_begin(bgep)) {
-		BGE_REPORT((bgep, "EEE setup skipped: PHY not accessible"));
-		return;
+		BGE_REPORT((bgep, "EEE setup failed: PHY not accessible"));
+		return (EIO);
 	}
 
 	mii_val = 0;
@@ -804,11 +824,14 @@ bge_eee_autoneg(bge_t * bgep, boolean_t adv_100fdx, boolean_t adv_1000fdx)
 	}
 
 	/* Enable EEE advertisement for the specified mode(s)... */
-	bge_mii_put16(bgep, MII_MMD_CTRL, MDIO_MMD_AN);
-	bge_mii_put16(bgep, MII_MMD_ADDRESS_DATA, MDIO_AN_EEE_ADV);
-	bge_mii_put16(bgep, MII_MMD_CTRL,
-	    MII_MMD_CTRL_DATA_NOINC | MDIO_MMD_AN);
-	bge_mii_put16(bgep, MII_MMD_ADDRESS_DATA, mii_val);
+	if ((err = bge_mii_put16_st(bgep, MII_MMD_CTRL, MDIO_MMD_AN)) != 0 ||
+	    (err = bge_mii_put16_st(bgep, MII_MMD_ADDRESS_DATA,
+	    MDIO_AN_EEE_ADV)) != 0 ||
+	    (err = bge_mii_put16_st(bgep, MII_MMD_CTRL,
+	    MII_MMD_CTRL_DATA_NOINC | MDIO_MMD_AN)) != 0 ||
+	    (err = bge_mii_put16_st(bgep, MII_MMD_ADDRESS_DATA,
+	    mii_val)) != 0)
+		goto done;
 
 	/*
 	 * Setup PHY DSP for EEE.  This depends on the PHY, so go by the
@@ -823,16 +846,21 @@ bge_eee_autoneg(bge_t * bgep, boolean_t adv_100fdx, boolean_t adv_1000fdx)
 			    MII_DSP_TAP26_RMRXSTO |
 			    MII_DSP_TAP26_OPCSINPT);
 		}
-		bge_phydsp_write(bgep, MII_DSP_TAP26, mii_val);
+		if ((err = bge_phydsp_write_st(bgep, MII_DSP_TAP26,
+		    mii_val)) != 0)
+			break;
 		/* fall through */
 	case CHIP_ASIC_REV_5720:
 	case CHIP_ASIC_REV_5762:
-		if (bge_phydsp_read_st(bgep, MII_DSP_CH34TP2, &mii_val) == 0)
-			(void) bge_phydsp_write_st(bgep, MII_DSP_CH34TP2,
+		if ((err = bge_phydsp_read_st(bgep, MII_DSP_CH34TP2,
+		    &mii_val)) == 0)
+			err = bge_phydsp_write_st(bgep, MII_DSP_CH34TP2,
 			    (mii_val | MII_DSP_CH34TP2_HIBW01));
 	}
 
+done:
 	bge_phy_dsp_end(bgep);
+	return (err);
 }
 
 void
@@ -871,13 +899,19 @@ bge_eee_adjust(bge_t * bgep)
 			    EEE_CONTROL_EXIT_36_US);
 		}
 
-		/* Read PHY's EEE negotiation status */
-		bge_mii_put16(bgep, MII_MMD_CTRL, MDIO_MMD_AN);
-		bge_mii_put16(bgep, MII_MMD_ADDRESS_DATA,
-		    EEE_CL45_D7_RESULT_STAT);
-		bge_mii_put16(bgep, MII_MMD_CTRL,
-		    MII_MMD_CTRL_DATA_NOINC | MDIO_MMD_AN);
-		mii_val = bge_mii_get16(bgep, MII_MMD_ADDRESS_DATA);
+		/* An incomplete indirect read cannot authorize LPI. */
+		mii_val = 0;
+		if (bge_mii_hold(bgep) == 0) {
+			if (bge_mii_put16_st(bgep, MII_MMD_CTRL,
+			    MDIO_MMD_AN) == 0 &&
+			    bge_mii_put16_st(bgep, MII_MMD_ADDRESS_DATA,
+			    EEE_CL45_D7_RESULT_STAT) == 0 &&
+			    bge_mii_put16_st(bgep, MII_MMD_CTRL,
+			    MII_MMD_CTRL_DATA_NOINC | MDIO_MMD_AN) == 0)
+				(void) bge_mii_get16_st(bgep,
+				    MII_MMD_ADDRESS_DATA, &mii_val);
+			bge_mii_release(bgep);
+		}
 
 		/* Enable EEE LPI request if EEE negotiated */
 		if ((mii_val == EEE_CL45_D7_RESULT_STAT_LP_1000T) ||
@@ -1134,14 +1168,16 @@ bge_update_copper(bge_t *bgep)
 	 * only once that restarts, so set it up before the MII_CONTROL
 	 * write below.
 	 */
-	bge_eee_autoneg(bgep, adv_autoneg && adv_100fdx,
-	    adv_autoneg && adv_1000fdx);
+	if (bge_eee_autoneg(bgep, adv_autoneg && adv_100fdx,
+	    adv_autoneg && adv_1000fdx) != 0)
+		return (DDI_FAILURE);
 
-	bge_mii_put16(bgep, MII_AN_ADVERT, anar);
-	if (auxctrl & MII_AUX_CTRL_NORM_EXT_LOOPBACK)
-		bge_mii_put16(bgep, MII_AUX_CONTROL, auxctrl);
-	bge_mii_put16(bgep, MII_MSCONTROL, gigctrl);
-	bge_mii_put16(bgep, MII_CONTROL, control);
+	if (bge_mii_put16_st(bgep, MII_AN_ADVERT, anar) != 0 ||
+	    ((auxctrl & MII_AUX_CTRL_NORM_EXT_LOOPBACK) &&
+	    bge_mii_put16_st(bgep, MII_AUX_CONTROL, auxctrl) != 0) ||
+	    bge_mii_put16_st(bgep, MII_MSCONTROL, gigctrl) != 0 ||
+	    bge_mii_put16_st(bgep, MII_CONTROL, control) != 0)
+		return (DDI_FAILURE);
 
 	BGE_DEBUG(("bge_update_copper: anar <- 0x%x", anar));
 	BGE_DEBUG(("bge_update_copper: auxctrl <- 0x%x", auxctrl));
@@ -1187,19 +1223,23 @@ bge_check_copper(bge_t *bgep, boolean_t recheck)
 	uint16_t aux;
 	uint_t mode;
 	boolean_t linkup;
-	int i;
+	uint16_t confirm, partner = 0, gigabit = 0;
 
 	/*
-	 * Step 10: read the status from the PHY (which is self-clearing
-	 * on read!); also read & clear the main (Ethernet) MAC status
-	 * (the relevant bits of this are write-one-to-clear).
+	 * Acknowledge the MAC event even when the PHY is busy.  Take one
+	 * grant for a complete sample.  Read the latched status twice and
+	 * defer failed or unstable samples to the periodic factotum.
 	 */
-	for (i = 0; i < 100; i++) {
-		drv_usecwait(40);
-		mii_status = bge_mii_get16(bgep, MII_STATUS);
-	}
 	emac_status = bge_reg_get32(bgep, ETHERNET_MAC_STATUS_REG);
 	bge_reg_put32(bgep, ETHERNET_MAC_STATUS_REG, emac_status);
+	if (bge_mii_hold(bgep) != 0) {
+		bgep->phy_retry = B_TRUE;
+		return (B_FALSE);
+	}
+	if (bge_mii_get16_st(bgep, MII_STATUS, &mii_status) != 0 ||
+	    bge_mii_get16_st(bgep, MII_STATUS, &mii_status) != 0 ||
+	    mii_status == 0xffff || mii_status == 0)
+		goto retry;
 
 	BGE_DEBUG(("bge_check_copper: link %d/%s, MII status 0x%x "
 	    "(was 0x%x), Ethernet MAC status 0x%x",
@@ -1211,56 +1251,57 @@ bge_check_copper(bge_t *bgep, boolean_t recheck)
 	 * we not forcing a recheck (i.e. the link state was already
 	 * known), there's nothing to do.
 	 */
-	if (mii_status == bgep->phy_gen_status && !recheck) {
-		BGE_DEBUG(("bge_check_copper: no link change"));
+	if (mii_status == bgep->phy_gen_status && !recheck &&
+	    !bgep->phy_retry) {
+		bge_mii_release(bgep);
 		return (B_FALSE);
 	}
 
-	do {
-		/*
-		 * Step 11: read AUX STATUS register to find speed/duplex
-		 */
-		for (i = 0; i < 2000; i++) {
-			drv_usecwait(10);
-			aux = bge_mii_get16(bgep, MII_AUX_STATUS);
-		}
-		BGE_CDB(bge_phydump, (bgep, mii_status, aux));
+	if (bge_mii_get16_st(bgep, MII_AUX_STATUS, &aux) != 0 ||
+	    aux == 0xffff)
+		goto retry;
+	BGE_CDB(bge_phydump, (bgep, mii_status, aux));
 
-		/*
-		 * We will only consider the link UP if all the readings
-		 * are consistent and give meaningful results ...
-		 */
-		mode = aux & MII_AUX_STATUS_MODE_MASK;
-		mode >>= MII_AUX_STATUS_MODE_SHIFT;
-		if (DEVICE_5906_SERIES_CHIPSETS(bgep)) {
-			linkup = BIS(aux, MII_AUX_STATUS_LINKUP);
-			linkup &= BIS(mii_status, MII_STATUS_LINKUP);
-		} else {
-			linkup = bge_copper_link_speed[mode] > 0;
-			linkup &= bge_copper_link_duplex[mode] !=
-			    LINK_DUPLEX_UNKNOWN;
-			linkup &= BIS(aux, MII_AUX_STATUS_LINKUP);
-			linkup &= BIS(mii_status, MII_STATUS_LINKUP);
-		}
+	/*
+	 * We will only consider the link UP if all the readings
+	 * are consistent and give meaningful results ...
+	 */
+	mode = aux & MII_AUX_STATUS_MODE_MASK;
+	mode >>= MII_AUX_STATUS_MODE_SHIFT;
+	if (DEVICE_5906_SERIES_CHIPSETS(bgep)) {
+		linkup = BIS(aux, MII_AUX_STATUS_LINKUP);
+		linkup &= BIS(mii_status, MII_STATUS_LINKUP);
+	} else {
+		linkup = bge_copper_link_speed[mode] > 0;
+		linkup &= bge_copper_link_duplex[mode] !=
+		    LINK_DUPLEX_UNKNOWN;
+		linkup &= BIS(aux, MII_AUX_STATUS_LINKUP);
+		linkup &= BIS(mii_status, MII_STATUS_LINKUP);
+	}
 
-		BGE_DEBUG(("bge_check_copper: MII status 0x%x aux 0x%x "
-		    "=> mode %d (%s)",
-		    mii_status, aux,
-		    mode, UPORDOWN(linkup)));
+	BGE_DEBUG(("bge_check_copper: MII status 0x%x aux 0x%x "
+	    "=> mode %d (%s)",
+	    mii_status, aux,
+	    mode, UPORDOWN(linkup)));
 
-		/*
-		 * Record current register values, then reread status
-		 * register & loop until it stabilises ...
-		 */
-		bgep->phy_aux_status = aux;
-		bgep->phy_gen_status = mii_status;
+	if (BIS(mii_status, MII_STATUS_LINKUP) && !linkup)
+		goto retry;
+	if (linkup && BIS(aux, MII_AUX_STATUS_LP_ANEG_ABLE)) {
+		if (!DEVICE_5906_SERIES_CHIPSETS(bgep) &&
+		    bgep->chipid.device != DEVICE_ID_5702fe &&
+		    bge_mii_get16_st(bgep, MII_MSSTATUS, &gigabit) != 0)
+			goto retry;
+		if (bge_mii_get16_st(bgep, MII_AN_LPABLE, &partner) != 0)
+			goto retry;
+	}
+	if (bge_mii_get16_st(bgep, MII_STATUS, &confirm) != 0 ||
+	    confirm != mii_status)
+		goto retry;
+	bge_mii_release(bgep);
 
-		for (i = 0; i < 100; i++)
-		{
-			drv_usecwait(40);
-			mii_status = bge_mii_get16(bgep, MII_STATUS);
-		}
-	} while (mii_status != bgep->phy_gen_status);
+	bgep->phy_retry = B_FALSE;
+	bgep->phy_aux_status = aux;
+	bgep->phy_gen_status = mii_status;
 
 	/*
 	 * Assume very little ...
@@ -1285,17 +1326,17 @@ bge_check_copper(bge_t *bgep, boolean_t recheck)
 	 * Discover all the link partner's abilities.
 	 * These are scattered through various registers ...
 	 */
-	if (BIS(aux, MII_AUX_STATUS_LP_ANEG_ABLE)) {
+	if (linkup && BIS(aux, MII_AUX_STATUS_LP_ANEG_ABLE)) {
 		bgep->param_lp_autoneg = B_TRUE;
 		bgep->param_link_autoneg = B_TRUE;
 		bgep->param_link_tx_pause = BIS(aux, MII_AUX_STATUS_TX_PAUSE);
 		bgep->param_link_rx_pause = BIS(aux, MII_AUX_STATUS_RX_PAUSE);
 
-		aux = bge_mii_get16(bgep, MII_MSSTATUS);
+		aux = gigabit;
 		bgep->param_lp_1000fdx = BIS(aux, MII_MSSTATUS_LP1000T_FD);
 		bgep->param_lp_1000hdx = BIS(aux, MII_MSSTATUS_LP1000T);
 
-		aux = bge_mii_get16(bgep, MII_AN_LPABLE);
+		aux = partner;
 		bgep->param_lp_100fdx = BIS(aux, MII_ABILITY_100BASE_TX_FD);
 		bgep->param_lp_100hdx = BIS(aux, MII_ABILITY_100BASE_TX);
 		bgep->param_lp_10fdx = BIS(aux, MII_ABILITY_10BASE_T_FD);
@@ -1346,6 +1387,11 @@ bge_check_copper(bge_t *bgep, boolean_t recheck)
 	        bgep->param_link_duplex);
 
 	return (B_TRUE);
+
+retry:
+	bge_mii_release(bgep);
+	bgep->phy_retry = B_TRUE;
+	return (B_FALSE);
 }
 
 static const phys_ops_t copper_ops = {
@@ -1970,6 +2016,7 @@ bge_phys_check(bge_t *bgep)
 	 * set for.  Otherwise nothing would be sent.
 	 */
 	if (bgep->param_loop_mode == BGE_LOOP_INTERNAL_MAC) {
+		bgep->phy_retry = B_FALSE;
 		bgep->lb_recheck = B_FALSE;
 		if (bgep->mac_lb_link)
 			return (B_FALSE);

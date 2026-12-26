@@ -1166,8 +1166,10 @@ bge_nic_zero(bge_t *bgep, bge_regno_t addr, uint32_t nbytes)
 #undef	BGE_DBG
 #define	BGE_DBG		BGE_DBG_MII	/* debug flag for this code	*/
 
-static uint16_t
-bge_mii_access(bge_t *bgep, bge_regno_t regno, uint16_t data, uint32_t cmd)
+/* Keep a failed transaction distinct from every 16-bit data value. */
+static int
+bge_mii_access(bge_t *bgep, bge_regno_t regno, uint16_t data, uint32_t cmd,
+    uint16_t *result)
 {
 	uint32_t timeout;
 	uint32_t regval1;
@@ -1208,7 +1210,7 @@ bge_mii_access(bge_t *bgep, bge_regno_t regno, uint16_t data, uint32_t cmd)
 	}
 
 	if (timeout == 0)
-		return ((uint16_t)~0u);
+		return (-1);
 
 	if (timeout != 100)
 		BGE_REPORT((bgep, "bge_mii_access: cmd 0x%x -- "
@@ -1229,11 +1231,11 @@ bge_mii_access(bge_t *bgep, bge_regno_t regno, uint16_t data, uint32_t cmd)
 	 * Drop out early if the READ FAILED bit is set -- this chip
 	 * could be a 5703/4S, with a SerDes instead of a PHY!
 	 */
-	if (regval2 & MI_COMMS_READ_FAILED)
-		return ((uint16_t)~0u);
+	if (regval1 & MI_COMMS_READ_FAILED)
+		return (-1);
 
 	if (timeout == 0)
-		return ((uint16_t)~0u);
+		return (-1);
 
 	/*
 	 * The PRM says to wait 5us after seeing the START bit clear
@@ -1266,12 +1268,14 @@ bge_mii_access(bge_t *bgep, bge_regno_t regno, uint16_t data, uint32_t cmd)
 	}
 
 	if (regval2 & MI_COMMS_START)
-		return ((uint16_t)~0u);
+		return (-1);
 
 	if (regval2 & MI_COMMS_READ_FAILED)
-		return ((uint16_t)~0u);
+		return (-1);
 
-	return ((regval2 & MI_COMMS_DATA_MASK) >> MI_COMMS_DATA_SHIFT);
+	if (result != NULL)
+		*result = (regval2 & MI_COMMS_DATA_MASK) >> MI_COMMS_DATA_SHIFT;
+	return (0);
 }
 
 static int bge_ape_lock(bge_t *bgep, int locknum);
@@ -1328,12 +1332,13 @@ bge_mii_release(bge_t *bgep)
 }
 
 /*
- * PHY register access that says whether it was made.  It fails only
- * when the APE PHY lock cannot be taken.
+ * Report both grant failure and failure of the MDIO transaction.
  */
 int
 bge_mii_get16_st(bge_t *bgep, bge_regno_t regno, uint16_t *datap)
 {
+	int error;
+
 	BGE_TRACE(("bge_mii_get16_st($%p, 0x%lx)",
 	    (void *)bgep, regno));
 
@@ -1347,15 +1352,17 @@ bge_mii_get16_st(bge_t *bgep, bge_regno_t regno, uint16_t *datap)
 
 	if (bge_mii_hold(bgep) != 0)
 		return (-1);
-	*datap = bge_mii_access(bgep, regno, 0, MI_COMMS_COMMAND_READ);
+	error = bge_mii_access(bgep, regno, 0, MI_COMMS_COMMAND_READ, datap);
 	bge_mii_release(bgep);
 
-	return (0);
+	return (error);
 }
 
 int
 bge_mii_put16_st(bge_t *bgep, bge_regno_t regno, uint16_t data)
 {
+	int error;
+
 	BGE_TRACE(("bge_mii_put16_st($%p, 0x%lx, 0x%x)",
 	    (void *)bgep, regno, data));
 
@@ -1367,10 +1374,10 @@ bge_mii_put16_st(bge_t *bgep, bge_regno_t regno, uint16_t data)
 
 	if (bge_mii_hold(bgep) != 0)
 		return (-1);
-	(void) bge_mii_access(bgep, regno, data, MI_COMMS_COMMAND_WRITE);
+	error = bge_mii_access(bgep, regno, data, MI_COMMS_COMMAND_WRITE, NULL);
 	bge_mii_release(bgep);
 
-	return (0);
+	return (error);
 }
 
 /*
@@ -6067,7 +6074,7 @@ bge_chip_factotum(caddr_t arg)
 
 	case BGE_CHIP_RUNNING:
 
-		if (bgep->chipid.device == DEVICE_ID_5700 ||
+		if (bgep->phy_retry || bgep->chipid.device == DEVICE_ID_5700 ||
 		    (bgep->poll_cpmu_link && bge_cpmu_link_changed(bgep))) {
 			if (bge_phys_check(bgep)) {
 				bgep->link_state = (bgep->param_link_up) ?

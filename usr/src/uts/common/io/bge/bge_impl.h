@@ -955,6 +955,7 @@ typedef struct bge {
 	 * Physical layer: copper only
 	 */
 	bge_regno_t		phy_mii_addr;	/* should be (const) 1!	*/
+	boolean_t		phy_retry;	/* incomplete link sample */
 	uint16_t		phy_gen_status;
 	uint16_t		phy_aux_status;
 

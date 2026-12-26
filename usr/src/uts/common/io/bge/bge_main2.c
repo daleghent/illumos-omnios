@@ -133,7 +133,7 @@ static int		bge_m_getprop(void *, const char *, mac_prop_id_t,
 static void		bge_m_propinfo(void *, const char *, mac_prop_id_t,
     mac_prop_info_handle_t);
 static int		bge_set_priv_prop(bge_t *, const char *, uint_t,
-    const void *);
+    const void *, boolean_t *);
 static int		bge_get_priv_prop(bge_t *, const char *, uint_t,
     void *);
 static void		bge_priv_propinfo(const char *,
@@ -544,10 +544,11 @@ bge_m_start(void *arg)
 		    (bgep->asf_pseudostop)) {
 			bgep->bge_mac_state = BGE_MAC_STARTED;
 			/* forcing a mac link update here */
-			bge_phys_check(bgep);
-			bgep->link_state = (bgep->param_link_up) ? LINK_STATE_UP :
-			                                           LINK_STATE_DOWN;
-			mac_link_update(bgep->mh, bgep->link_state);
+			if (bge_phys_check(bgep) || !bgep->phy_retry) {
+				bgep->link_state = bgep->param_link_up ?
+				    LINK_STATE_UP : LINK_STATE_DOWN;
+				mac_link_update(bgep->mh, bgep->link_state);
+			}
 			mutex_exit(bgep->genlock);
 			return (0);
 		}
@@ -700,6 +701,22 @@ bge_param_locked(mac_prop_id_t pr_num)
 /*
  * callback functions for set/get of properties
  */
+static boolean_t
+bge_program_prop(bge_t *bgep)
+{
+	boolean_t ok;
+
+	if (bgep->bge_chip_state == BGE_CHIP_ERROR ||
+	    bgep->bge_chip_state == BGE_CHIP_FAULT)
+		return (B_FALSE);
+	ok = (bge_reprogram(bgep) != IOC_INVAL);
+	if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK)
+		ok = B_FALSE;
+	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
+		ok = B_FALSE;
+	return (ok);
+}
+
 static int
 bge_m_setprop(void *barg, const char *pr_name, mac_prop_id_t pr_num,
     uint_t pr_valsize, const void *pr_val)
@@ -709,6 +726,11 @@ bge_m_setprop(void *barg, const char *pr_name, mac_prop_id_t pr_num,
 	uint32_t cur_mtu, new_mtu;
 	chip_id_t next;
 	link_flowctrl_t fl;
+	boolean_t reprogram = B_FALSE;
+	uint_t en_1000fdx, en_1000hdx, en_100fdx, en_100hdx, en_10fdx, en_10hdx;
+	uint_t adv_1000fdx, adv_1000hdx, adv_100fdx, adv_100hdx;
+	uint_t adv_10fdx, adv_10hdx, adv_autoneg, adv_pause, adv_asym_pause;
+	uint_t link_rx_pause, link_tx_pause, drain_max, msi_cnt;
 
 	mutex_enter(bgep->genlock);
 	if (bgep->param_loop_mode != BGE_LOOP_NONE &&
@@ -739,33 +761,57 @@ bge_m_setprop(void *barg, const char *pr_name, mac_prop_id_t pr_num,
 		return (ENOTSUP);
 	}
 
+	/* A failed PHY test can leave the transceiver in forced mode. */
+	en_1000fdx = bgep->param_en_1000fdx;
+	en_1000hdx = bgep->param_en_1000hdx;
+	en_100fdx = bgep->param_en_100fdx;
+	en_100hdx = bgep->param_en_100hdx;
+	en_10fdx = bgep->param_en_10fdx;
+	en_10hdx = bgep->param_en_10hdx;
+	adv_1000fdx = bgep->param_adv_1000fdx;
+	adv_1000hdx = bgep->param_adv_1000hdx;
+	adv_100fdx = bgep->param_adv_100fdx;
+	adv_100hdx = bgep->param_adv_100hdx;
+	adv_10fdx = bgep->param_adv_10fdx;
+	adv_10hdx = bgep->param_adv_10hdx;
+	adv_autoneg = bgep->param_adv_autoneg;
+	adv_pause = bgep->param_adv_pause;
+	adv_asym_pause = bgep->param_adv_asym_pause;
+	link_rx_pause = bgep->param_link_rx_pause;
+	link_tx_pause = bgep->param_link_tx_pause;
+	drain_max = bgep->param_drain_max;
+	msi_cnt = bgep->param_msi_cnt;
+
 	switch (pr_num) {
 		case MAC_PROP_EN_1000FDX_CAP:
 			bgep->param_en_1000fdx = *(uint8_t *)pr_val;
 			bgep->param_adv_1000fdx = *(uint8_t *)pr_val;
-			goto reprogram;
+			reprogram = B_TRUE;
+			break;
 		case MAC_PROP_EN_1000HDX_CAP:
 			bgep->param_en_1000hdx = *(uint8_t *)pr_val;
 			bgep->param_adv_1000hdx = *(uint8_t *)pr_val;
-			goto reprogram;
+			reprogram = B_TRUE;
+			break;
 		case MAC_PROP_EN_100FDX_CAP:
 			bgep->param_en_100fdx = *(uint8_t *)pr_val;
 			bgep->param_adv_100fdx = *(uint8_t *)pr_val;
-			goto reprogram;
+			reprogram = B_TRUE;
+			break;
 		case MAC_PROP_EN_100HDX_CAP:
 			bgep->param_en_100hdx = *(uint8_t *)pr_val;
 			bgep->param_adv_100hdx = *(uint8_t *)pr_val;
-			goto reprogram;
+			reprogram = B_TRUE;
+			break;
 		case MAC_PROP_EN_10FDX_CAP:
 			bgep->param_en_10fdx = *(uint8_t *)pr_val;
 			bgep->param_adv_10fdx = *(uint8_t *)pr_val;
-			goto reprogram;
+			reprogram = B_TRUE;
+			break;
 		case MAC_PROP_EN_10HDX_CAP:
 			bgep->param_en_10hdx = *(uint8_t *)pr_val;
 			bgep->param_adv_10hdx = *(uint8_t *)pr_val;
-reprogram:
-			if (err == 0 && bge_reprogram(bgep) == IOC_INVAL)
-				err = EINVAL;
+			reprogram = B_TRUE;
 			break;
 		case MAC_PROP_ADV_1000FDX_CAP:
 		case MAC_PROP_ADV_1000HDX_CAP:
@@ -781,8 +827,7 @@ reprogram:
 			break;
 		case MAC_PROP_AUTONEG:
 			bgep->param_adv_autoneg = *(uint8_t *)pr_val;
-			if (bge_reprogram(bgep) == IOC_INVAL)
-				err = EINVAL;
+			reprogram = B_TRUE;
 			break;
 		case MAC_PROP_MTU:
 			cur_mtu = bgep->chipid.default_mtu;
@@ -879,19 +924,52 @@ reprogram:
 				break;
 			}
 
-			if (err == 0) {
-				if (bge_reprogram(bgep) == IOC_INVAL)
-					err = EINVAL;
-			}
-
+			reprogram = (err == 0);
 			break;
 		case MAC_PROP_PRIVATE:
 			err = bge_set_priv_prop(bgep, pr_name, pr_valsize,
-			    pr_val);
+			    pr_val, &reprogram);
 			break;
 		default:
 			err = ENOTSUP;
 			break;
+	}
+
+	if (reprogram && !bge_program_prop(bgep)) {
+		/* Restore the accepted settings before retrying the PHY. */
+		bgep->param_en_1000fdx = en_1000fdx;
+		bgep->param_en_1000hdx = en_1000hdx;
+		bgep->param_en_100fdx = en_100fdx;
+		bgep->param_en_100hdx = en_100hdx;
+		bgep->param_en_10fdx = en_10fdx;
+		bgep->param_en_10hdx = en_10hdx;
+		bgep->param_adv_1000fdx = adv_1000fdx;
+		bgep->param_adv_1000hdx = adv_1000hdx;
+		bgep->param_adv_100fdx = adv_100fdx;
+		bgep->param_adv_100hdx = adv_100hdx;
+		bgep->param_adv_10fdx = adv_10fdx;
+		bgep->param_adv_10hdx = adv_10hdx;
+		bgep->param_adv_autoneg = adv_autoneg;
+		bgep->param_adv_pause = adv_pause;
+		bgep->param_adv_asym_pause = adv_asym_pause;
+		bgep->param_link_rx_pause = link_rx_pause;
+		bgep->param_link_tx_pause = link_tx_pause;
+		bgep->param_drain_max = drain_max;
+		bgep->param_msi_cnt = msi_cnt;
+		err = EIO;
+		if (!bge_program_prop(bgep) &&
+		    bgep->bge_chip_state == BGE_CHIP_RUNNING) {
+			bgep->lb_recheck = B_TRUE;
+			bgep->mac_lb_link = B_FALSE;
+			bgep->param_link_up = B_FALSE;
+			bgep->param_link_speed = 0;
+			bgep->param_link_duplex = LINK_DUPLEX_UNKNOWN;
+			bgep->param_link_autoneg = B_FALSE;
+			bgep->link_state = LINK_STATE_UNKNOWN;
+			bgep->bge_chip_state = BGE_CHIP_ERROR;
+			mac_link_update(bgep->mh, LINK_STATE_UNKNOWN);
+			bge_wake_factotum(bgep);
+		}
 	}
 	mutex_exit(bgep->genlock);
 	return (err);
@@ -1092,7 +1170,7 @@ bge_m_propinfo(void *barg, const char *pr_name, mac_prop_id_t pr_num,
 /* ARGSUSED */
 static int
 bge_set_priv_prop(bge_t *bgep, const char *pr_name, uint_t pr_valsize,
-    const void *pr_val)
+    const void *pr_val, boolean_t *reprogram)
 {
 	int err = 0;
 	long result;
@@ -1103,8 +1181,7 @@ bge_set_priv_prop(bge_t *bgep, const char *pr_name, uint_t pr_valsize,
 			err = EINVAL;
 		} else {
 			bgep->param_adv_pause = (uint32_t)result;
-			if (bge_reprogram(bgep) == IOC_INVAL)
-				err = EINVAL;
+			*reprogram = B_TRUE;
 		}
 		return (err);
 	}
@@ -1114,8 +1191,7 @@ bge_set_priv_prop(bge_t *bgep, const char *pr_name, uint_t pr_valsize,
 			err = EINVAL;
 		} else {
 			bgep->param_adv_asym_pause = (uint32_t)result;
-			if (bge_reprogram(bgep) == IOC_INVAL)
-				err = EINVAL;
+			*reprogram = B_TRUE;
 		}
 		return (err);
 	}
@@ -1139,8 +1215,7 @@ bge_set_priv_prop(bge_t *bgep, const char *pr_name, uint_t pr_valsize,
 			err = EINVAL;
 		else {
 			bgep->param_drain_max = (uint32_t)result;
-			if (bge_reprogram(bgep) == IOC_INVAL)
-				err = EINVAL;
+			*reprogram = B_TRUE;
 		}
 		return (err);
 	}
@@ -1155,8 +1230,7 @@ bge_set_priv_prop(bge_t *bgep, const char *pr_name, uint_t pr_valsize,
 			err = EINVAL;
 		else {
 			bgep->param_msi_cnt = (uint32_t)result;
-			if (bge_reprogram(bgep) == IOC_INVAL)
-				err = EINVAL;
+			*reprogram = B_TRUE;
 		}
 		return (err);
 	}
