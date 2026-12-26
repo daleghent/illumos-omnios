@@ -618,6 +618,7 @@ static int
 bge_unicst_set(void *arg, const uint8_t *macaddr, int slot)
 {
 	bge_t *bgep = arg;		/* private device info	*/
+	ether_addr_t saved;
 
 	BGE_TRACE(("bge_unicst_set($%p, %s)", arg,
 	    ether_sprintf((void *)macaddr)));
@@ -634,14 +635,10 @@ bge_unicst_set(void *arg, const uint8_t *macaddr, int slot)
 		mutex_exit(bgep->genlock);
 		return (EIO);
 	}
+	ethaddr_copy(bgep->curr_addr[slot].addr, saved);
 	ethaddr_copy(macaddr, bgep->curr_addr[slot].addr);
-	if (bge_chip_sync(bgep, B_FALSE) == DDI_FAILURE) {
-		(void) bge_check_acc_handle(bgep, bgep->cfg_handle);
-		(void) bge_check_acc_handle(bgep, bgep->io_handle);
-		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
-		mutex_exit(bgep->genlock);
-		return (EIO);
-	}
+	if (bge_chip_sync(bgep, B_FALSE) == DDI_FAILURE)
+		goto failed;
 	if (bgep->asf_enabled) {
 		/*
 		 * The above bge_chip_sync() function wrote the ethernet MAC
@@ -662,17 +659,8 @@ bge_unicst_set(void *arg, const uint8_t *macaddr, int slot)
 		}
 		bge_chip_stop(bgep, B_FALSE);
 
-		if (bge_restart(bgep, B_FALSE) == DDI_FAILURE) {
-			/* The heartbeat and chip are both stopped. */
-			bgep->bge_chip_state = BGE_CHIP_ERROR;
-			bge_wake_factotum(bgep);
-			(void) bge_check_acc_handle(bgep, bgep->cfg_handle);
-			(void) bge_check_acc_handle(bgep, bgep->io_handle);
-			ddi_fm_service_impact(bgep->devinfo,
-			    DDI_SERVICE_DEGRADED);
-			mutex_exit(bgep->genlock);
-			return (EIO);
-		}
+		if (bge_restart(bgep, B_FALSE) == DDI_FAILURE)
+			goto failed;
 
 		/*
 		 * Start our ASF heartbeat counter as soon as possible.
@@ -686,19 +674,26 @@ bge_unicst_set(void *arg, const uint8_t *macaddr, int slot)
 		}
 	}
 	BGE_DEBUG(("bge_unicst_set($%p) done", arg));
-	if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK) {
-		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
-		mutex_exit(bgep->genlock);
-		return (EIO);
-	}
-	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK) {
-		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
-		mutex_exit(bgep->genlock);
-		return (EIO);
-	}
+	if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK ||
+	    bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
+		goto failed;
 	mutex_exit(bgep->genlock);
-
 	return (0);
+
+failed:
+	/*
+	 * The address change has not committed.  In particular, a
+	 * failed removal still owns its slot and steering rule.  Let
+	 * recovery replay the accepted table.
+	 */
+	ethaddr_copy(saved, bgep->curr_addr[slot].addr);
+	(void) bge_check_acc_handle(bgep, bgep->cfg_handle);
+	(void) bge_check_acc_handle(bgep, bgep->io_handle);
+	bgep->bge_chip_state = BGE_CHIP_ERROR;
+	bge_wake_factotum(bgep);
+	ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
+	mutex_exit(bgep->genlock);
+	return (EIO);
 }
 
 static boolean_t
@@ -1648,7 +1643,7 @@ bge_addmac(void *arg, const uint8_t * mac_addr)
 	mutex_exit(bgep->genlock);
 
 	if ((err = bge_unicst_set(bgep, mac_addr, slot)) != 0)
-		goto fail;
+		goto release;
 
 	/*
 	 * With RSS the one group spreads every address it accepts over all
@@ -1700,7 +1695,9 @@ bge_addmac(void *arg, const uint8_t * mac_addr)
 fail:
 	/* Clear the address just set */
 	(void) bge_unicst_set(bgep, zero_addr, slot);
+release:
 	mutex_enter(bgep->genlock);
+	bzero(bgep->curr_addr[slot].addr, ETHERADDRL);
 	bgep->curr_addr[slot].set = B_FALSE;
 	bgep->unicst_addr_avail++;
 	mutex_exit(bgep->genlock);
@@ -1733,6 +1730,11 @@ bge_remmac(void *arg, const uint8_t *mac_addr)
 	}
 
 	ASSERT(bgep->curr_addr[slot].set);
+	if (!bgep->rss_enabled && (rinfop == NULL ||
+	    ether_cmp(mac_addr, rrp->mac_addr_val) != 0)) {
+		mutex_exit(bgep->genlock);
+		return (EINVAL);
+	}
 	mutex_exit(bgep->genlock);
 
 	if ((err = bge_unicst_set(bgep, zero_addr, slot)) != 0)
@@ -1745,9 +1747,6 @@ bge_remmac(void *arg, const uint8_t *mac_addr)
 		mutex_exit(bgep->genlock);
 		return (0);
 	}
-
-	if (rinfop == NULL || ether_cmp(mac_addr, rrp->mac_addr_val) != 0)
-		return (EINVAL);
 
 	start = rinfop->start;
 	rulep[start].mask_value = 0;
