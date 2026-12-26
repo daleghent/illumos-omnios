@@ -3326,8 +3326,6 @@ bge_chip_id_init(bge_t *bgep, chip_id_t *cidp)
 		    "Device 'pci%04x,%04x' (%d) revision %d not supported",
 		    cidp->vendor, cidp->device, cidp->chip_label,
 		    cidp->revision);
-	else
-		cidp->flags |= CHIP_FLAG_SUPPORTED;
 
 	/* Validate both the device ID and NVRAM reads before commit. */
 	err = 0;

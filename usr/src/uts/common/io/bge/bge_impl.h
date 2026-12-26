@@ -725,7 +725,6 @@ typedef struct {
 	uint32_t		mask_pci_int;
 } chip_id_t;
 
-#define	CHIP_FLAG_SUPPORTED	0x80
 #define	CHIP_FLAG_SERDES	0x40
 #define	CHIP_FLAG_PARTIAL_CSUM	0x20
 #define	CHIP_FLAG_NO_1000HDX_ADV	0x02

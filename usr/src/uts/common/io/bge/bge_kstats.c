@@ -395,24 +395,21 @@ static const bge_ksindex_t bge_chipid[] = {
 	{ 5,				"subsystem_vendor_id"	},
 	{ 6,				"subsystem_device_id"	},
 	{ 7,				"revision_id"		},
-	{ 8,				"cache_line_size"	},
-	{ 9,				"latency_timer"		},
 
-	{ 10,				"flags"			},
-	{ 11,				"chip_type"		},
-	{ 12,				"mbuf_base"		},
-	{ 13,				"mbuf_count"		},
-	{ 14,				"hw_mac_addr"		},
+	{ 8,				"chip_type"		},
+	{ 9,				"mbuf_base"		},
+	{ 10,				"mbuf_count"		},
+	{ 11,				"hw_mac_addr"		},
 
-	{ 15,				"&bus_type"		},
-	{ 16,				"&bus_speed"		},
-	{ 17,				"&bus_size"		},
-	{ 18,				"&supported"		},
-	{ 19,				"&interface"		},
+	{ 12,				"&bus_type"		},
+	{ 13,				"&bus_speed"		},
+	{ 14,				"&bus_size"		},
+	{ 15,				"&interface"		},
 
-	{ 20,				"nvtype"		},
+	{ 16,				"&nvtype"		},
 
-	{ 21,				"asic_rev_prod_id"	},
+	{ 17,				"asic_rev_prod_id"	},
+	{ 18,				"&stepping"		},
 
 	{ -1,				NULL			}
 };
@@ -473,12 +470,59 @@ bge_set_bus_kstats(bge_t *bgep, kstat_named_t *knp)
 	bge_set_char_kstat(knp++, width);
 }
 
+/*
+ * The stepping of the silicon, such as "A1".  The ASIC revision has the
+ * letter in bits 11:8 and the number in bits 7:0.  Newer chips keep it in
+ * the product ID register, older ones in the top half of the MHCR.  Some
+ * older models share their silicon with another one, whose stepping this is.
+ */
+static void
+bge_set_stepping_kstat(bge_t *bgep, kstat_named_t *knp)
+{
+	uint32_t rev = bgep->chipid.asic_rev >> 16;
+	char stepping[sizeof (knp->value.c)];
+
+	if (MHCR_CHIP_ASIC_REV(bgep) == CHIP_ASIC_REV_USE_PROD_ID_REG) {
+		rev = bgep->chipid.asic_rev_prod_id;
+		if (rev == 0 || rev == PCI_EINVAL32) {
+			bge_set_char_kstat(knp, "unknown");
+			return;
+		}
+	}
+
+	(void) snprintf(stepping, sizeof (stepping), "%c%u",
+	    'A' + ((rev >> 8) & 0xf), rev & 0xff);
+	bge_set_char_kstat(knp, stepping);
+}
+
+/*
+ * How the NVRAM is accessed, which need not be what it is made of.
+ */
+static const char *
+bge_nvtype_name(enum bge_nvmem_type nvtype)
+{
+	switch (nvtype) {
+	case BGE_NVTYPE_NONE:
+		return ("none");
+	case BGE_NVTYPE_SEEPROM:
+		return ("seeprom");
+	case BGE_NVTYPE_LEGACY_SEEPROM:
+		return ("legacy seeprom");
+	case BGE_NVTYPE_UNBUFFERED_FLASH:
+		return ("flash");
+	case BGE_NVTYPE_BUFFERED_FLASH:
+		return ("buffered flash");
+	default:
+		return ("unknown");
+	}
+}
+
 static int
 bge_chipid_update(kstat_t *ksp, int flag)
 {
 	bge_t *bgep;
 	kstat_named_t *knp;
-	uint64_t tmp;
+	ddi_acc_handle_t handle;
 
 	if (flag != KSTAT_READ)
 		return (EACCES);
@@ -486,49 +530,45 @@ bge_chipid_update(kstat_t *ksp, int flag)
 	bgep = ksp->ks_private;
 	knp = ksp->ks_data;
 
+	mutex_enter(bgep->genlock);
+	handle = bgep->cfg_handle;
+
+	/*
+	 * Read the registers that can change.  Read the device ID as well,
+	 * because chipid.device is not the real one on a 5717 C0.
+	 */
 	(knp++)->value.ui64 = bgep->chipid.asic_rev;
-	(knp++)->value.ui64 = bgep->chipid.businfo;
-	(knp++)->value.ui64 = bgep->chipid.command;
+	(knp++)->value.ui64 = pci_config_get32(handle, PCI_CONF_BGE_PCISTATE);
+	(knp++)->value.ui64 = pci_config_get16(handle, PCI_CONF_COMM);
 
 	(knp++)->value.ui64 = bgep->chipid.vendor;
-	(knp++)->value.ui64 = bgep->chipid.device;
+	(knp++)->value.ui64 = pci_config_get16(handle, PCI_CONF_DEVID);
 	(knp++)->value.ui64 = bgep->chipid.subven;
 	(knp++)->value.ui64 = bgep->chipid.subdev;
 	(knp++)->value.ui64 = bgep->chipid.revision;
-	(knp++)->value.ui64 = bgep->chipid.clsize;
-	(knp++)->value.ui64 = bgep->chipid.latency;
 
-	(knp++)->value.ui64 = bgep->chipid.flags;
 	(knp++)->value.ui64 = bgep->chipid.chip_label;
-	(knp++)->value.ui64 = bgep->chipid.mbuf_base;
-	(knp++)->value.ui64 = bgep->chipid.mbuf_length;
+	(knp++)->value.ui64 = bge_reg_get32(bgep, MBUF_POOL_BASE_REG);
+	(knp++)->value.ui64 = bge_reg_get32(bgep, MBUF_POOL_LENGTH_REG);
 	(knp++)->value.ui64 = bgep->chipid.hw_mac_addr;
 
-	/*
-	 * Now we interpret some of the above into readable strings
-	 */
-	mutex_enter(bgep->genlock);
 	bge_set_bus_kstats(bgep, knp);
-	if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK) {
+	knp += 3;
+	bge_set_char_kstat(knp++,
+	    bgep->chipid.flags & CHIP_FLAG_SERDES ? "serdes" : "copper");
+
+	bge_set_char_kstat(knp++, bge_nvtype_name(bgep->chipid.nvtype));
+
+	(knp++)->value.ui64 = bgep->chipid.asic_rev_prod_id;
+	bge_set_stepping_kstat(bgep, knp++);
+
+	if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK ||
+	    bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK) {
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
 		mutex_exit(bgep->genlock);
 		return (EIO);
 	}
 	mutex_exit(bgep->genlock);
-	knp += 3;
-
-	tmp = bgep->chipid.flags;
-	bge_set_char_kstat(knp++,
-	    tmp & CHIP_FLAG_SUPPORTED ? "yes" : "no");
-	bge_set_char_kstat(knp++,
-	    tmp & CHIP_FLAG_SERDES ? "serdes" : "copper");
-
-	(knp++)->value.ui64 =
-	    ((bgep->chipid.nvtype == BGE_NVTYPE_NONE) ||
-	     (bgep->chipid.nvtype == BGE_NVTYPE_UNKNOWN)) ?
-	    0 : bgep->chipid.nvtype;
-
-	(knp++)->value.ui64 = bgep->chipid.asic_rev_prod_id;
 
 	return (0);
 }
