@@ -5415,6 +5415,7 @@ static boolean_t
 bge_factotum_stall_check(bge_t *bgep)
 {
 	uint32_t dogval;
+	uint32_t rxstatus;
 	bge_status_t *bsp;
 	uint64_t now = gethrtime();
 
@@ -5443,6 +5444,24 @@ bge_factotum_stall_check(bge_t *bgep)
 	bsp = DMA_VPTR(bgep->status_block);
 	if (dogval < bge_watchdog_count || bge_recycle(bgep, bsp))
 		return (B_FALSE);
+
+	/*
+	 * Transmit stops while the link partner holds us paused with
+	 * flow control, and that is not a stall: restart the watchdog
+	 * instead of resetting the chip.  The status bits latch, so
+	 * write them back to clear them for the next check.
+	 */
+	if (bge_reg_get32(bgep, RECEIVE_MAC_MODE_REG) &
+	    RECEIVE_MODE_FLOW_CONTROL) {
+		rxstatus = bge_reg_get32(bgep, RECEIVE_MAC_STATUS_REG);
+		if ((rxstatus & RECEIVE_STATUS_REMOTE_XOFFED) ||
+		    ((rxstatus & RECEIVE_STATUS_RCVD_XOFF) &&
+		    (rxstatus & RECEIVE_STATUS_RCVD_XON))) {
+			bge_reg_put32(bgep, RECEIVE_MAC_STATUS_REG, rxstatus);
+			bgep->watchdog = 1;
+			return (B_FALSE);
+		}
+	}
 
 #if !defined(BGE_NETCONSOLE)
 	BGE_REPORT((bgep, "Tx stall detected, watchdog code 0x%x", dogval));

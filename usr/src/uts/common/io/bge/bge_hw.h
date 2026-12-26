@@ -966,7 +966,7 @@ extern "C" {
 #define	RECEIVE_MAC_STATUS_REG		0x046c
 #define	RECEIVE_STATUS_RCVD_XON		0x00000004
 #define	RECEIVE_STATUS_RCVD_XOFF	0x00000002
-#define	RECEIVE_STATUS_SENT_XOFF	0x00000001
+#define	RECEIVE_STATUS_REMOTE_XOFFED	0x00000001	/* we are paused */
 
 /*
  * These four-byte registers constitute a hash table for deciding
