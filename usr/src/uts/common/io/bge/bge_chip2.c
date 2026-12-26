@@ -1470,25 +1470,29 @@ bge_flash_access(bge_t *bgep, uint32_t cmd, bge_regno_t addr, uint32_t *dp)
 	cmd |= NVM_FLASH_CMD_LAST;
 	cmd |= NVM_FLASH_CMD_DONE;
 
-	bge_reg_put32(bgep, NVM_FLASH_WRITE_REG, *dp);
+	/* <*dp> is only input for a write: it has no value for a read */
+	if (cmd & NVM_FLASH_CMD_WR)
+		bge_reg_put32(bgep, NVM_FLASH_WRITE_REG, *dp);
 	bge_reg_put32(bgep, NVM_FLASH_ADDR_REG, addr);
 	bge_reg_put32(bgep, NVM_FLASH_CMD_REG, cmd);
 
 	/*
-	 * Allow up to 1000ms ...
+	 * Allow up to 100ms ...
 	 */
-	for (tries = 0; tries < 1000; ++tries) {
+	for (tries = 0; tries < 10000; ++tries) {
 		regval = bge_reg_get32(bgep, NVM_FLASH_CMD_REG);
 		if (regval & NVM_FLASH_CMD_DONE)
 			break;
-		drv_usecwait(1);
+		drv_usecwait(10);
 	}
 
 	if (regval & NVM_FLASH_CMD_DONE) {
 		/*
 		 * All OK; read the data from the Flash read register
 		 */
-		BGE_DEBUG(("bge_flash_access: complete after %d us", tries));
+		BGE_DEBUG(("bge_flash_access: complete after %d us",
+		    tries * 10));
+		drv_usecwait(10);
 		*dp = bge_reg_get32(bgep, NVM_FLASH_READ_REG);
 		return (0);
 	}
@@ -1941,6 +1945,18 @@ bge_nvmem_id(bge_t *bgep)
 		nvtype = BGE_NVTYPE_SEEPROM;
 		break;
 
+	case DEVICE_ID_5725:
+	case DEVICE_ID_5727:
+		/*
+		 * These can boot from OTP memory with no NVRAM at all,
+		 * which they show by an NVRAM vendor strap of 0.
+		 */
+		config1 = bge_reg_get32(bgep, NVM_CONFIG1_REG);
+		if ((config1 & NVM_CFG1_5762_VENDOR_MASK) == 0) {
+			nvtype = BGE_NVTYPE_NONE;
+			break;
+		}
+		/* FALLTHROUGH */
 	case DEVICE_ID_5702:
 	case DEVICE_ID_5702fe:
 	case DEVICE_ID_5703C:
@@ -1956,8 +1972,6 @@ bge_nvmem_id(bge_t *bgep)
 	case DEVICE_ID_5719:
 	case DEVICE_ID_5720:
 	case DEVICE_ID_5724:
-	case DEVICE_ID_5725:
-	case DEVICE_ID_5727:
 	case DEVICE_ID_57780:
 	case DEVICE_ID_5780:
 	case DEVICE_ID_5782:
@@ -1995,7 +2009,14 @@ bge_nvmem_id(bge_t *bgep)
 	case DEVICE_ID_57791:
 	case DEVICE_ID_57795:
 		config1 = bge_reg_get32(bgep, NVM_CONFIG1_REG);
-		if (config1 & NVM_CFG1_FLASH_MODE)
+		/*
+		 * The 5717 family reads its NVRAM through the flash command
+		 * interface whatever the flash mode bit says.  A BCM5719
+		 * has the bit clear, and the serial EEPROM interface then
+		 * returns zeroes for an image that is really there.
+		 */
+		if ((config1 & NVM_CFG1_FLASH_MODE) ||
+		    DEVICE_5717_SERIES_CHIPSETS(bgep))
 			if (config1 & NVM_CFG1_BUFFERED_MODE)
 				nvtype = BGE_NVTYPE_BUFFERED_FLASH;
 			else
