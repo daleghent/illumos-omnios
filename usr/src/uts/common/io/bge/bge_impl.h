@@ -989,6 +989,7 @@ typedef struct bge {
 	boolean_t		recv_hw_tcp_csum;
 	boolean_t		promisc;
 	boolean_t		manual_reset;
+	boolean_t		dma_stop_failed; /* reset before DMA release */
 	boolean_t		bootcode_wait;	/* resumed: power was off */
 	boolean_t		lso_enabled;	/* TCP segmentation offload */
 	uint32_t		led_ctrl;	/* LED control at chip start */
@@ -1298,6 +1299,7 @@ int bge_chip_id_init(bge_t *bgep, chip_id_t *cidp);
 void bge_chip_coalesce_update(bge_t *bgep);
 int bge_chip_start(bge_t *bgep, boolean_t reset_phy);
 void bge_chip_stop(bge_t *bgep, boolean_t fault);
+void bge_chip_fault(bge_t *bgep);
 #ifndef __sparc
 void bge_chip_stop_nonblocking(bge_t *bgep);
 #endif
@@ -1362,6 +1364,7 @@ extern uint32_t bge_debug;
 
 /* bge_main.c */
 int bge_restart(bge_t *bgep, boolean_t reset_phy);
+void bge_reset_for_stop(bge_t *bgep);
 int bge_check_acc_handle(bge_t *bgep, ddi_acc_handle_t handle);
 int bge_rx_acc_status(bge_t *);
 int bge_check_dma_handle(bge_t *bgep, ddi_dma_handle_t handle);

@@ -3934,6 +3934,34 @@ bge_chip_stop_nonblocking(bge_t *bgep)
 #endif
 
 /*
+ * A faulted allocation can be discarded only after the engines have
+ * stopped or a subsequent chip reset has been verified.
+ */
+void
+bge_chip_fault(bge_t *bgep)
+{
+	ASSERT(mutex_owned(bgep->genlock));
+	ASSERT(!bgep->dma_stop_failed);
+
+	bgep->bge_chip_state = BGE_CHIP_FAULT;
+	if (!bgep->manual_reset)
+		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_LOST);
+	if (!bgep->bge_dma_error)
+		return;
+
+	if (bgep->progress & PROGRESS_INTR) {
+		bge_intr_disable(bgep);
+		bge_fini_rings(bgep);
+		bgep->progress &= ~PROGRESS_INTR;
+	}
+	if (bgep->progress & PROGRESS_BUFS) {
+		bge_free_bufs(bgep);
+		bgep->progress &= ~PROGRESS_BUFS;
+	}
+	bgep->bge_dma_error = B_FALSE;
+}
+
+/*
  * bge_chip_stop() -- stop all chip processing
  *
  * If the <fault> parameter is B_TRUE, we're stopping the chip because
@@ -3943,14 +3971,19 @@ bge_chip_stop_nonblocking(bge_t *bgep)
 void
 bge_chip_stop(bge_t *bgep, boolean_t fault)
 {
-	bge_regno_t regno;
-	bge_regno_t *rbp;
 	boolean_t ok = B_TRUE;
 
 	BGE_TRACE(("bge_chip_stop($%p)",
 	    (void *)bgep));
 
 	ASSERT(mutex_owned(bgep->genlock));
+
+	/*
+	 * FAULT has already stopped.  A failed stop, on the other hand,
+	 * requires a verified reset even if a later poll would succeed.
+	 */
+	if (bgep->dma_stop_failed || bgep->bge_chip_state == BGE_CHIP_FAULT)
+		return;
 
 	/* A delayed LPI request belongs to the link being stopped. */
 	bgep->eee_lpi_wait = 0;
@@ -3986,9 +4019,6 @@ bge_chip_stop(bge_t *bgep, boolean_t fault)
 	ok &= bge_chip_disable_engine(bgep, MEMORY_ARBITER_MODE_REG, 0);
 	ok &= bge_chip_disable_engine(bgep, MEMORY_ARBITER_MODE_REG, 0);
 
-	if (!ok && !fault)
-		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_UNAFFECTED);
-
 	/*
 	 * Finally, disable (all) MAC events & clear the MAC status
 	 */
@@ -3996,34 +4026,26 @@ bge_chip_stop(bge_t *bgep, boolean_t fault)
 	bge_reg_put32(bgep, ETHERNET_MAC_STATUS_REG, ~0);
 
 	/*
-	 * if we're stopping the chip because of a detected fault then do
-	 * appropriate actions
+	 * A timeout leaves ownership of the DMA mappings uncertain.  Keep
+	 * the rings and interrupt handles intact until the factotum can
+	 * reset the chip outside the hardware interrupt handler.  A reset
+	 * already in progress will consume the failure itself.
 	 */
-	if (fault) {
-		if (bgep->bge_chip_state != BGE_CHIP_FAULT) {
-			bgep->bge_chip_state = BGE_CHIP_FAULT;
-			if (!bgep->manual_reset)
-				ddi_fm_service_impact(bgep->devinfo,
-				    DDI_SERVICE_LOST);
-			if (bgep->bge_dma_error) {
-				/*
-				 * need to free buffers in case the fault was
-				 * due to a memory error in a buffer - got to
-				 * do a fair bit of tidying first
-				 */
-				if (bgep->progress & PROGRESS_INTR) {
-					bge_intr_disable(bgep);
-					bge_fini_rings(bgep);
-					bgep->progress &= ~PROGRESS_INTR;
-				}
-				if (bgep->progress & PROGRESS_BUFS) {
-					bge_free_bufs(bgep);
-					bgep->progress &= ~PROGRESS_BUFS;
-				}
-				bgep->bge_dma_error = B_FALSE;
-			}
-		}
-	} else
+	if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK)
+		ok = B_FALSE;
+	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
+		ok = B_FALSE;
+	if (!ok) {
+		bgep->dma_stop_failed = B_TRUE;
+		bgep->bge_chip_state = BGE_CHIP_ERROR;
+		if (!bgep->detaching)
+			bge_wake_factotum(bgep);
+		return;
+	}
+
+	if (fault)
+		bge_chip_fault(bgep);
+	else
 		bgep->bge_chip_state = BGE_CHIP_STOPPED;
 }
 
@@ -4428,6 +4450,9 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 				BGE_FIRMWARE_MAILBOX);
 			i++;
 		}
+		if (bgep->dma_stop_failed &&
+		    mailbox != (uint32_t)~BGE_MAGIC_NUM_FIRMWARE_INIT_DONE)
+			retval = DDI_FAILURE;
 
 #ifndef BGE_NETCONSOLE
 		if (!bgep->asf_newhandshake) {
@@ -4449,7 +4474,8 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 	 */
 	if (!bge_poll_firmware(bgep, &mac)) {
 		BGE_REPORT((bgep, "chip reset: the bootcode did not finish"));
-		if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
+		if (bgep->dma_stop_failed ||
+		    DEVICE_5717_SERIES_CHIPSETS(bgep) ||
 		    DEVICE_5725_SERIES_CHIPSETS(bgep) ||
 		    DEVICE_57765_SERIES_CHIPSETS(bgep)) {
 			/* Wait for bootcode before mode control. */
@@ -4560,6 +4586,24 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 
 	if (retval != DDI_SUCCESS)
 		goto reset_failed;
+
+	/*
+	 * After a failed stop, check that the reset really disabled both
+	 * DMA engines and status block updates before releasing any memory.
+	 */
+	if (bgep->dma_stop_failed) {
+		if (!bge_chip_poll_engine(bgep, READ_DMA_MODE_REG,
+		    STATE_MACHINE_ENABLE_BIT, 0) ||
+		    !bge_chip_poll_engine(bgep, WRITE_DMA_MODE_REG,
+		    STATE_MACHINE_ENABLE_BIT, 0) ||
+		    !bge_chip_poll_engine(bgep, HOST_COALESCE_MODE_REG,
+		    STATE_MACHINE_ENABLE_BIT, 0))
+			goto reset_failed;
+		if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK ||
+		    bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
+			goto reset_failed;
+	}
+
 	/* Enable MSI code */
 	if (bgep->intr_type == DDI_INTR_TYPE_MSI)
 		bge_reg_set32(bgep, MSI_MODE_REG,
@@ -4623,6 +4667,13 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 	if (bgep->led_mode != MAC_LED_DEFAULT)
 		bge_chip_led_update(bgep);
 
+	if (bgep->dma_stop_failed) {
+		if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK ||
+		    bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
+			goto reset_failed;
+		bgep->dma_stop_failed = B_FALSE;
+	}
+
 	/*
 	 * Record the new state
 	 */
@@ -4631,6 +4682,13 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 	return (DDI_SUCCESS);
 
 reset_failed:
+	if (bgep->dma_stop_failed) {
+		bgep->bge_chip_state = BGE_CHIP_ERROR;
+		/* Even a requested MTU change now needs fault recovery. */
+		bgep->manual_reset = B_FALSE;
+		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
+		return (DDI_FAILURE);
+	}
 	bgep->bge_chip_state = BGE_CHIP_STOPPED;
 	if (!bgep->asf_enabled)
 		bge_ape_driver_state_change(bgep, BGE_SHUTDOWN_RESET);
@@ -5558,7 +5616,7 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 start_failed:
 	/* Engines may already be active, even on the direct start path. */
 	bge_chip_stop(bgep, B_FALSE);
-	if (!bgep->asf_enabled)
+	if (!bgep->asf_enabled && !bgep->dma_stop_failed)
 		bge_ape_driver_state_change(bgep, BGE_SHUTDOWN_RESET);
 	return (DDI_FAILURE);
 }
@@ -5873,6 +5931,12 @@ bge_intr(caddr_t arg1, caddr_t arg2)
 	return (result);
 
 chip_stop:
+
+	/* Detach has already quiesced DMA and reserved the interrupt table. */
+	if (bgep->detaching) {
+		mutex_exit(bgep->genlock);
+		return (result);
+	}
 
 	if (bgep->asf_enabled && bgep->asf_status == ASF_STAT_RUN) {
 		/*
@@ -6218,7 +6282,14 @@ bge_chip_factotum(caddr_t arg)
 			bge_asf_pre_reset_operations(bgep, BGE_INIT_RESET);
 			(void) bge_check_acc_handle(bgep, bgep->cfg_handle);
 		}
-		bge_chip_stop(bgep, B_TRUE);
+		/*
+		 * A timed-out stop still owns its mappings.  A further
+		 * reset failure leaves CHIP_ERROR for the next cyclic.
+		 */
+		if (bgep->dma_stop_failed)
+			bge_reset_for_stop(bgep);
+		else
+			bge_chip_stop(bgep, B_TRUE);
 		(void) bge_check_acc_handle(bgep, bgep->io_handle);
 	}
 	mutex_exit(bgep->genlock);

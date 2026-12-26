@@ -344,10 +344,12 @@ bge_reinit_rings(bge_t *bgep)
  */
 
 /*
- *	bge_reset() -- reset h/w & rings to initial state
+ * Serialize a chip reset with every ring user.  A reset to finish a
+ * failed stop must be possible even with a DMA fault outstanding, but
+ * must never reinitialize the affected descriptors.
  */
 static int
-bge_reset(bge_t *bgep, uint_t asf_mode)
+bge_reset_common(bge_t *bgep, uint_t asf_mode, boolean_t reinit)
 {
 	uint32_t	ring;
 	int retval;
@@ -372,15 +374,16 @@ bge_reset(bge_t *bgep, uint_t asf_mode)
 
 	/*
 	 * Receive can report a DMA error while we wait for its ring.
-	 * Check here for every reset caller, before touching the rings.
-	 * Let the worker dispose of them after we drop these locks.
+	 * Check here before touching the rings.  Let the worker dispose
+	 * of a faulted allocation after we drop these locks.
 	 */
-	if (bgep->bge_dma_error) {
+	if (reinit && bgep->bge_dma_error) {
 		bgep->bge_chip_state = BGE_CHIP_ERROR;
 		retval = DDI_FAILURE;
 	} else {
 		retval = bge_chip_reset(bgep, B_TRUE, asf_mode);
-		bge_reinit_rings(bgep);
+		if (retval == DDI_SUCCESS && reinit)
+			bge_reinit_rings(bgep);
 	}
 
 	/*
@@ -396,11 +399,20 @@ bge_reset(bge_t *bgep, uint_t asf_mode)
 		mutex_exit(bgep->recv[ring].rx_lock);
 	rw_exit(bgep->errlock);
 
-	if (bgep->bge_dma_error)
+	if (reinit && bgep->bge_dma_error)
 		bge_wake_factotum(bgep);
 
 	BGE_DEBUG(("bge_reset($%p) done", (void *)bgep));
 	return (retval);
+}
+
+/*
+ *	bge_reset() -- reset h/w & rings to initial state
+ */
+static int
+bge_reset(bge_t *bgep, uint_t asf_mode)
+{
+	return (bge_reset_common(bgep, asf_mode, B_TRUE));
 }
 
 /*
@@ -417,6 +429,8 @@ bge_stop(bge_t *bgep)
 		bgep->asf_pseudostop = B_TRUE;
 	} else {
 		bge_chip_stop(bgep, B_FALSE);
+		if (bgep->dma_stop_failed)
+			return;
 		/*
 		 * Hand the MAC back to the APE management firmware
 		 * while the interface is down.
@@ -481,6 +495,54 @@ bge_restart(bge_t *bgep, boolean_t reset_phys)
 
 
 /*
+ * Release the extra transmit allocations after an administrative stop.
+ */
+static void
+bge_trim_txbufs(bge_t *bgep)
+{
+	send_ring_t *srp;
+	uint32_t ring;
+
+	ASSERT(mutex_owned(bgep->genlock));
+	ASSERT(!bgep->dma_stop_failed);
+
+	rw_enter(bgep->errlock, RW_WRITER);
+	for (ring = 0; ring < bgep->chipid.tx_rings; ++ring) {
+		srp = &bgep->send[ring];
+		mutex_enter(srp->tx_lock);
+		if (srp->tx_array > 1)
+			bge_free_txbuf_arrays(srp);
+		mutex_exit(srp->tx_lock);
+	}
+	rw_exit(bgep->errlock);
+}
+
+/*
+ * Finish a failed stop in the factotum.  Leave bus mastering enabled
+ * while MSI-X vectors are installed, as on a normal restart.  On last
+ * close the reset hands the MAC back to management and leaves it idle.
+ */
+void
+bge_reset_for_stop(bge_t *bgep)
+{
+	ASSERT(mutex_owned(bgep->genlock));
+	ASSERT(bgep->dma_stop_failed);
+	ASSERT(!bgep->bge_intr_running);
+
+	if (bge_reset_common(bgep, bgep->asf_enabled ? ASF_MODE_POST_INIT :
+	    ASF_MODE_SHUTDOWN, B_FALSE) != DDI_SUCCESS)
+		return;
+
+	if (!bgep->bge_dma_error && !bgep->asf_enabled &&
+	    bgep->bge_mac_state == BGE_MAC_STOPPED) {
+		bge_trim_txbufs(bgep);
+		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_RESTORED);
+	} else {
+		bge_chip_fault(bgep);
+	}
+}
+
+/*
  * ========== Nemo-required management entry points ==========
  */
 
@@ -494,8 +556,6 @@ static void
 bge_m_stop(void *arg)
 {
 	bge_t *bgep = arg;		/* private device info	*/
-	send_ring_t *srp;
-	uint32_t ring;
 
 	BGE_TRACE(("bge_m_stop($%p)", arg));
 
@@ -516,20 +576,11 @@ bge_m_stop(void *arg)
 	mac_link_update(bgep->mh, bgep->link_state);
 
 	/*
-	 * Free the possible tx buffers allocated in tx process.
+	 * On a timeout the worker owns cleanup, including extra TX buffers.
 	 */
 	if ((bgep->progress & PROGRESS_INTR) && !bgep->asf_pseudostop &&
-	    bgep->bge_chip_state != BGE_CHIP_ERROR) {
-		rw_enter(bgep->errlock, RW_WRITER);
-		for (ring = 0; ring < bgep->chipid.tx_rings; ++ring) {
-			srp = &bgep->send[ring];
-			mutex_enter(srp->tx_lock);
-			if (srp->tx_array > 1)
-				bge_free_txbuf_arrays(srp);
-			mutex_exit(srp->tx_lock);
-		}
-		rw_exit(bgep->errlock);
-	}
+	    !bgep->dma_stop_failed && bgep->bge_chip_state != BGE_CHIP_ERROR)
+		bge_trim_txbufs(bgep);
 	bgep->bge_mac_state = BGE_MAC_STOPPED;
 	BGE_DEBUG(("bge_m_stop($%p) done", arg));
 	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
@@ -557,7 +608,7 @@ bge_m_start(void *arg)
 	 */
 	if ((bgep->progress & PROGRESS_INTR) && bgep->bge_dma_error)
 		bgep->bge_chip_state = BGE_CHIP_ERROR;
-	if (!(bgep->progress & PROGRESS_INTR) ||
+	if (bgep->detaching || !(bgep->progress & PROGRESS_INTR) ||
 	    bgep->bge_chip_state == BGE_CHIP_ERROR) {
 		/* can happen during autorecovery */
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
@@ -627,7 +678,7 @@ bge_unicst_set(void *arg, const uint8_t *macaddr, int slot)
 	 * Sync the chip's idea of the address too ...
 	 */
 	mutex_enter(bgep->genlock);
-	if (!(bgep->progress & PROGRESS_INTR) ||
+	if (bgep->detaching || !(bgep->progress & PROGRESS_INTR) ||
 	    bgep->bge_chip_state == BGE_CHIP_ERROR ||
 	    bgep->bge_chip_state == BGE_CHIP_FAULT) {
 		/* can happen during autorecovery */
@@ -875,7 +926,8 @@ bge_m_setprop(void *barg, const char *pr_name, mac_prop_id_t pr_num,
 			 * An interrupt retry can retain the old allocation
 			 * with its original layout.  Keep that layout fixed.
 			 */
-			if (bgep->bge_mac_state == BGE_MAC_STARTED ||
+			if (bgep->detaching ||
+			    bgep->bge_mac_state == BGE_MAC_STARTED ||
 			    bgep->bge_chip_state == BGE_CHIP_FAULT ||
 			    bgep->bge_chip_state == BGE_CHIP_ERROR ||
 			    !(bgep->progress & PROGRESS_INTR)) {
@@ -4774,6 +4826,10 @@ bge_suspend(bge_t *bgep)
 		return (DDI_FAILURE);
 	}
 	bge_stop(bgep);
+	if (bgep->dma_stop_failed) {
+		mutex_exit(bgep->genlock);
+		return (DDI_FAILURE);
+	}
 	if (bge_phys_idle(bgep) != DDI_SUCCESS) {
 		(void) bge_check_acc_handle(bgep, bgep->io_handle);
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
@@ -4863,6 +4919,15 @@ bge_detach(dev_info_t *devinfo, ddi_detach_cmd_t cmd)
 	}
 
 	mutex_enter(bgep->genlock);
+	/*
+	 * Once mac_unregister() succeeds we cannot defer teardown to the
+	 * factotum.  Leave an incomplete stop attached for recovery.
+	 */
+	if (bgep->bge_mac_state == BGE_MAC_STARTED || bgep->bge_intr_running ||
+	    bgep->bge_chip_state == BGE_CHIP_ERROR) {
+		mutex_exit(bgep->genlock);
+		return (DDI_FAILURE);
+	}
 	if (bgep->asf_enabled && ((bgep->asf_status == ASF_STAT_RUN) ||
 	    (bgep->asf_status == ASF_STAT_RUN_INIT))) {
 
@@ -4889,6 +4954,12 @@ bge_detach(dev_info_t *devinfo, ddi_detach_cmd_t cmd)
 			ddi_fm_service_impact(bgep->devinfo,
 			    DDI_SERVICE_UNAFFECTED);
 	}
+	if (bgep->dma_stop_failed || bgep->bge_chip_state == BGE_CHIP_RUNNING) {
+		mutex_exit(bgep->genlock);
+		return (DDI_FAILURE);
+	}
+	/* Exclude a new start or recovery while dropping genlock. */
+	bgep->detaching = B_TRUE;
 	mutex_exit(bgep->genlock);
 
 	/*
@@ -4897,8 +4968,12 @@ bge_detach(dev_info_t *devinfo, ddi_detach_cmd_t cmd)
 	 * in which case we just return failure without shutting
 	 * down chip operations.
 	 */
-	if (mac_unregister(bgep->mh) != 0)
+	if (mac_unregister(bgep->mh) != 0) {
+		mutex_enter(bgep->genlock);
+		bgep->detaching = B_FALSE;
+		mutex_exit(bgep->genlock);
 		return (DDI_FAILURE);
+	}
 
 	/*
 	 * All activity stopped, so we can clean up & exit
