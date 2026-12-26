@@ -3465,6 +3465,7 @@ bge_sync_mac_modes(bge_t *bgep)
 	else
 		macmode &= ~ETHERNET_MODE_MAC_LOOPBACK;
 	bge_reg_put32(bgep, ETHERNET_MAC_MODE_REG, macmode);
+	drv_usecwait(40);
 	BGE_DEBUG(("bge_sync_mac_modes($%p) Ethernet MAC mode 0x%x => 0x%x",
 	    (void *)bgep, regval, macmode));
 
@@ -3903,6 +3904,7 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 	uint32_t mhcr_base;
 	uint32_t mhcr;
 	uint32_t sx0;
+	uint32_t macmode;
 	uint32_t i, tries;
 	uint32_t mailbox;
 	int retval = DDI_SUCCESS;
@@ -3972,6 +3974,14 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 			bge_asf_pre_reset_operations(bgep, BGE_SHUTDOWN_RESET);
 		}
 	}
+
+	/*
+	 * Keep the MAC port mode and duplex across the reset.  The management
+	 * firmware may have set them for its own traffic, and bge sets them
+	 * again only when the link changes.
+	 */
+	macmode = bge_reg_get32(bgep, ETHERNET_MAC_MODE_REG) &
+	    (ETHERNET_MODE_PORTMODE_MASK | ETHERNET_MODE_HALF_DUPLEX);
 
 	/*
 	 * Tell the APE management firmware that the driver is taking
@@ -4198,13 +4208,13 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 	bge_reg_set32(bgep, SERIAL_EEPROM_ADDRESS_REG, SEEPROM_ACCESS_INIT);
 
 	/*
-	 * Step 20: clear the Ethernet MAC mode register
+	 * Step 20: clear the Ethernet MAC mode register, apart from the port
+	 * mode and duplex kept from before the reset
 	 */
 	if (bgep->ape_enabled)
-		bge_reg_put32(bgep, ETHERNET_MAC_MODE_REG,
-		    ETHERNET_MODE_APE_TX_EN | ETHERNET_MODE_APE_RX_EN);
-	else
-		bge_reg_put32(bgep, ETHERNET_MAC_MODE_REG, 0);
+		macmode |= ETHERNET_MODE_APE_TX_EN | ETHERNET_MODE_APE_RX_EN;
+	bge_reg_put32(bgep, ETHERNET_MAC_MODE_REG, macmode);
+	drv_usecwait(40);
 
 	/*
 	 * Step 21: restore cache-line-size, latency timer, and
@@ -4806,10 +4816,12 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	/*
 	 * Step 72: Enable MAC DMA engines
 	 * Step 73: Clear & enable MAC statistics
+	 *
+	 * Set bits rather than write the register, which already holds the
+	 * port mode and duplex that bge_chip_sync() set above.
 	 */
 	if (bgep->ape_enabled) {
-		/* XXX put32 instead of set32 ? */
-		bge_reg_put32(bgep, ETHERNET_MAC_MODE_REG,
+		bge_reg_set32(bgep, ETHERNET_MAC_MODE_REG,
 		    ETHERNET_MODE_APE_TX_EN | ETHERNET_MODE_APE_RX_EN);
 	}
 	bge_reg_set32(bgep, ETHERNET_MAC_MODE_REG,
