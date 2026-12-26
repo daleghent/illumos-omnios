@@ -3948,6 +3948,8 @@ bge_chip_stop(bge_t *bgep, boolean_t fault)
 
 	ASSERT(mutex_owned(bgep->genlock));
 
+	/* A delayed LPI request belongs to the link being stopped. */
+	bgep->eee_lpi_wait = 0;
 	pci_config_put32(bgep->cfg_handle, PCI_CONF_BGE_MHCR,
 	    (pci_config_get32(bgep->cfg_handle, PCI_CONF_BGE_MHCR) |
 	     MHCR_MASK_PCI_INT_OUTPUT));
@@ -6398,7 +6400,14 @@ bge_chip_cyclic(void *arg)
 		break;
 	}
 
-	if (bgep->eee_lpi_wait && !--bgep->eee_lpi_wait) {
+	if (bgep->bge_chip_state != BGE_CHIP_RUNNING ||
+	    bgep->param_loop_mode != BGE_LOOP_NONE || bgep->phy_retry ||
+	    !bgep->chipid.eee || !bgep->param_link_up ||
+	    !bgep->param_adv_autoneg || !bgep->param_link_autoneg ||
+	    bgep->param_link_duplex != LINK_DUPLEX_FULL ||
+	    (bgep->param_link_speed != 100 && bgep->param_link_speed != 1000))
+		bgep->eee_lpi_wait = 0;
+	if (bgep->eee_lpi_wait != 0 && --bgep->eee_lpi_wait == 0) {
 		BGE_DEBUG(("eee cyclic, lpi enabled"));
 		bge_eee_enable(bgep);
 	}

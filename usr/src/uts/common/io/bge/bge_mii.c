@@ -883,7 +883,9 @@ bge_eee_adjust(bge_t * bgep)
 	 * LPI can be used only on a link that was autonegotiated, at full
 	 * duplex, at 1000 or 100 Mb/s.
 	 */
-	if (bgep->param_link_up && bgep->param_adv_autoneg &&
+	if (bgep->chipid.eee && bgep->param_loop_mode == BGE_LOOP_NONE &&
+	    bgep->param_link_up && bgep->param_adv_autoneg &&
+	    bgep->param_link_autoneg &&
 	    bgep->param_link_duplex == LINK_DUPLEX_FULL &&
 	    (bgep->param_link_speed == 1000 ||
 	    bgep->param_link_speed == 100)) {
@@ -1232,10 +1234,8 @@ bge_check_copper(bge_t *bgep, boolean_t recheck)
 	 */
 	emac_status = bge_reg_get32(bgep, ETHERNET_MAC_STATUS_REG);
 	bge_reg_put32(bgep, ETHERNET_MAC_STATUS_REG, emac_status);
-	if (bge_mii_hold(bgep) != 0) {
-		bgep->phy_retry = B_TRUE;
-		return (B_FALSE);
-	}
+	if (bge_mii_hold(bgep) != 0)
+		goto defer;
 	if (bge_mii_get16_st(bgep, MII_STATUS, &mii_status) != 0 ||
 	    bge_mii_get16_st(bgep, MII_STATUS, &mii_status) != 0 ||
 	    mii_status == 0xffff || mii_status == 0)
@@ -1390,6 +1390,9 @@ bge_check_copper(bge_t *bgep, boolean_t recheck)
 
 retry:
 	bge_mii_release(bgep);
+defer:
+	/* The previous negotiation can no longer authorize LPI. */
+	bgep->eee_lpi_wait = 0;
 	bgep->phy_retry = B_TRUE;
 	return (B_FALSE);
 }
@@ -1984,6 +1987,8 @@ bge_phys_update(bge_t *bgep)
 	BGE_TRACE(("bge_phys_update($%p)", (void *)bgep));
 
 	ASSERT(mutex_owned(bgep->genlock));
+	/* Cancel any request scheduled before this PHY reprogramming. */
+	bgep->eee_lpi_wait = 0;
 	return ((*bgep->physops->phys_update)(bgep));
 }
 
