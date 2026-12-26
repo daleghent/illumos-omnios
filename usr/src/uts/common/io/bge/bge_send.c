@@ -1035,10 +1035,16 @@ bge_send_drain(caddr_t arg)
 	uint_t ring = 0;	/* use ring 0 */
 	bge_t *bgep;
 	send_ring_t *srp;
+	mac_ring_handle_t handle;
 
 	bgep = (void *)arg;
 	BGE_TRACE(("bge_send_drain($%p)", (void *)bgep));
 
+	rw_enter(bgep->errlock, RW_READER);
+	if (!bgep->rings_live || bgep->bge_chip_state != BGE_CHIP_RUNNING) {
+		rw_exit(bgep->errlock);
+		return (DDI_INTR_CLAIMED);
+	}
 	srp = &bgep->send[ring];
 	bge_send_serial(bgep, srp);
 
@@ -1051,11 +1057,15 @@ bge_send_drain(caddr_t arg)
 	    (bgep->bge_mac_state == BGE_MAC_STARTED)) {
 		srp->tx_resched_needed = B_FALSE;
 		bgep->tx_resched_needed = B_FALSE;
-		if (srp->ring_handle != NULL)
-			mac_tx_ring_update(bgep->mh, srp->ring_handle);
+		handle = srp->ring_handle;
+		bgep->tx_resched++;
+		rw_exit(bgep->errlock);
+		if (handle != NULL)
+			mac_tx_ring_update(bgep->mh, handle);
 		else
 			mac_tx_update(bgep->mh);
-		bgep->tx_resched++;
+	} else {
+		rw_exit(bgep->errlock);
 	}
 
 	return (DDI_INTR_CLAIMED);
@@ -1075,7 +1085,8 @@ bge_ring_tx_mac(void *arg, mblk_t *mp)
 	ASSERT(mp != NULL);
 
 	rw_enter(bgep->errlock, RW_READER);
-	if ((bgep->bge_mac_state != BGE_MAC_STARTED) ||
+	if (!bgep->rings_live ||
+	    (bgep->bge_mac_state != BGE_MAC_STARTED) ||
 	    (bgep->bge_chip_state != BGE_CHIP_RUNNING) ||
 	    !(bgep->param_link_up)) {
 		freemsgchain(mp);
@@ -1113,7 +1124,8 @@ bge_m_tx(void *arg, mblk_t *mp)
 	ASSERT(bgep->bge_mac_state == BGE_MAC_STARTED);
 
 	rw_enter(bgep->errlock, RW_READER);
-	if ((bgep->bge_chip_state != BGE_CHIP_RUNNING) ||
+	if (!bgep->rings_live ||
+	    (bgep->bge_chip_state != BGE_CHIP_RUNNING) ||
 	    !(bgep->param_link_up)) {
 		BGE_DEBUG(("bge_m_tx: chip not running or link down"));
 		freemsgchain(mp);

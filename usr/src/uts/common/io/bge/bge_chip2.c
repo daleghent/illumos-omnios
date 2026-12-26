@@ -3912,9 +3912,7 @@ bge_chip_stop(bge_t *bgep, boolean_t fault)
 				 */
 				if (bgep->progress & PROGRESS_INTR) {
 					bge_intr_disable(bgep);
-					rw_enter(bgep->errlock, RW_WRITER);
 					bge_fini_rings(bgep);
-					rw_exit(bgep->errlock);
 					bgep->progress &= ~PROGRESS_INTR;
 				}
 				if (bgep->progress & PROGRESS_BUFS) {

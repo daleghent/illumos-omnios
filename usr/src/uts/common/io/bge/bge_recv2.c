@@ -376,6 +376,11 @@ bge_poll_ring(void *arg, int bytes_to_pickup)
 	mblk_t *mp;
 	size_t sz = 0;
 
+	rw_enter(bgep->errlock, RW_READER);
+	if (!bgep->rings_live || bgep->bge_chip_state != BGE_CHIP_RUNNING) {
+		rw_exit(bgep->errlock);
+		return (NULL);
+	}
 	mutex_enter(rrp->rx_lock);
 
 	/*
@@ -393,6 +398,7 @@ bge_poll_ring(void *arg, int bytes_to_pickup)
 		bgep->bge_chip_state = BGE_CHIP_ERROR;
 		bge_fm_ereport(bgep, DDI_FM_DEVICE_INVAL_STATE);
 		mutex_exit(rrp->rx_lock);
+		rw_exit(bgep->errlock);
 		return (NULL);
 	}
 	if (bge_check_dma_handle(bgep, rrp->desc.dma_hdl) != DDI_FM_OK) {
@@ -401,6 +407,7 @@ bge_poll_ring(void *arg, int bytes_to_pickup)
 		bgep->bge_dma_error = B_TRUE;
 		bgep->bge_chip_state = BGE_CHIP_ERROR;
 		mutex_exit(rrp->rx_lock);
+		rw_exit(bgep->errlock);
 		return (NULL);
 	}
 
@@ -424,6 +431,7 @@ bge_poll_ring(void *arg, int bytes_to_pickup)
 	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
 		bgep->bge_chip_state = BGE_CHIP_ERROR;
 	mutex_exit(rrp->rx_lock);
+	rw_exit(bgep->errlock);
 	return (head);
 }
 

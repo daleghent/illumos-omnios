@@ -915,15 +915,12 @@ typedef struct bge {
 	 * Any of the locks can be acquired singly, but where multiple
 	 * locks are acquired, they *must* be in the order:
 	 *
-	 *	genlock >>> rx_lock >>> rf_lock >>> tx_lock >>> tc_lock.
+	 *	genlock > errlock > rx_lock > rf_lock > tx_lock > tc_lock.
 	 *
-	 * and within any one class of lock the rings must be locked in
-	 * ascending order (send[0].tc_lock >>> send[1].tc_lock), etc.
-	 *
-	 * Note: actually I don't believe there's any need to acquire
-	 * locks on multiple rings, or even locks of all these classes
-	 * concurrently; but I've set out the above order so there is a
-	 * clear definition of lock hierarchy in case it's ever needed.
+	 * Acquire locks of a given class in ascending ring order.
+	 * Callbacks take errlock for reading before testing rings_live.
+	 * A writer closes admission and drains readers before destroying
+	 * ring locks.  Hardware handlers are disabled separately.
 	 *
 	 * Note: the combinations of locks that are actually held
 	 * concurrently are:
@@ -935,6 +932,7 @@ typedef struct bge {
 	 */
 	kmutex_t		genlock[1];
 	krwlock_t		errlock[1];
+	boolean_t		rings_live;	/* protected by errlock */
 	kmutex_t		softintrlock[1];
 
 	/*

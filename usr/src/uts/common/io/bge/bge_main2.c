@@ -360,11 +360,11 @@ bge_reset(bge_t *bgep, uint_t asf_mode)
 	 * Grab all the other mutexes in the world (this should
 	 * ensure no other threads are manipulating driver state)
 	 */
+	rw_enter(bgep->errlock, RW_WRITER);
 	for (ring = 0; ring < BGE_RECV_RINGS_MAX; ++ring)
 		mutex_enter(bgep->recv[ring].rx_lock);
 	for (ring = 0; ring < BGE_BUFF_RINGS_MAX; ++ring)
 		mutex_enter(bgep->buff[ring].rf_lock);
-	rw_enter(bgep->errlock, RW_WRITER);
 	for (ring = 0; ring < BGE_SEND_RINGS_MAX; ++ring)
 		mutex_enter(bgep->send[ring].tx_lock);
 	for (ring = 0; ring < BGE_SEND_RINGS_MAX; ++ring)
@@ -380,11 +380,11 @@ bge_reset(bge_t *bgep, uint_t asf_mode)
 		mutex_exit(bgep->send[ring].tc_lock);
 	for (ring = 0; ring < BGE_SEND_RINGS_MAX; ++ring)
 		mutex_exit(bgep->send[ring].tx_lock);
-	rw_exit(bgep->errlock);
 	for (ring = BGE_BUFF_RINGS_MAX; ring-- > 0; )
 		mutex_exit(bgep->buff[ring].rf_lock);
 	for (ring = BGE_RECV_RINGS_MAX; ring-- > 0; )
 		mutex_exit(bgep->recv[ring].rx_lock);
+	rw_exit(bgep->errlock);
 
 	BGE_DEBUG(("bge_reset($%p) done", (void *)bgep));
 	return (retval);
@@ -485,10 +485,9 @@ bge_m_stop(void *arg)
 	 * Just stop processing, then record new GLD state
 	 */
 	mutex_enter(bgep->genlock);
-	if (!(bgep->progress & PROGRESS_INTR)) {
-		/* can happen during autorecovery */
-		bgep->bge_chip_state = BGE_CHIP_STOPPED;
-	} else
+	/* A stop changes MAC intent but must leave recovery pending. */
+	if ((bgep->progress & PROGRESS_INTR) &&
+	    bgep->bge_chip_state != BGE_CHIP_FAULT)
 		bge_stop(bgep);
 
 	bgep->link_state = LINK_STATE_UNKNOWN;
@@ -497,8 +496,7 @@ bge_m_stop(void *arg)
 	/*
 	 * Free the possible tx buffers allocated in tx process.
 	 */
-	if (!bgep->asf_pseudostop)
-	{
+	if ((bgep->progress & PROGRESS_INTR) && !bgep->asf_pseudostop) {
 		rw_enter(bgep->errlock, RW_WRITER);
 		for (ring = 0; ring < bgep->chipid.tx_rings; ++ring) {
 			srp = &bgep->send[ring];
@@ -1714,12 +1712,18 @@ bge_flag_intr_disable(mac_intr_handle_t ih)
 static int
 bge_ring_start(mac_ring_driver_t rh, uint64_t mr_gen_num)
 {
-	recv_ring_t *rx_ring;
+	recv_ring_t *rx_ring = (recv_ring_t *)rh;
+	bge_t *bgep = rx_ring->bgep;
 
-	rx_ring = (recv_ring_t *)rh;
+	rw_enter(bgep->errlock, RW_READER);
+	if (!bgep->rings_live) {
+		rw_exit(bgep->errlock);
+		return (EIO);
+	}
 	mutex_enter(rx_ring->rx_lock);
 	rx_ring->ring_gen_num = mr_gen_num;
 	mutex_exit(rx_ring->rx_lock);
+	rw_exit(bgep->errlock);
 	return (0);
 }
 
@@ -2714,6 +2718,10 @@ bge_init_rings(bge_t *bgep)
 		bge_init_recv_ring(bgep, ring);
 	for (ring = 0; ring < BGE_BUFF_RINGS_MAX; ++ring)
 		bge_init_buff_ring(bgep, ring);
+
+	rw_enter(bgep->errlock, RW_WRITER);
+	bgep->rings_live = B_TRUE;
+	rw_exit(bgep->errlock);
 }
 
 /*
@@ -2726,6 +2734,9 @@ bge_fini_rings(bge_t *bgep)
 
 	BGE_TRACE(("bge_fini_rings($%p)", (void *)bgep));
 
+	rw_enter(bgep->errlock, RW_WRITER);
+	bgep->rings_live = B_FALSE;
+	rw_exit(bgep->errlock);
 	for (ring = 0; ring < BGE_BUFF_RINGS_MAX; ++ring)
 		bge_fini_buff_ring(bgep, ring);
 	for (ring = 0; ring < BGE_RECV_RINGS_MAX; ++ring)
@@ -3627,6 +3638,10 @@ bge_resume(dev_info_t *devinfo)
 	 * All OK, reinitialise h/w & kick off GLD scheduling
 	 */
 	mutex_enter(bgep->genlock);
+	if (!bgep->rings_live) {
+		mutex_exit(bgep->genlock);
+		return (DDI_FAILURE);
+	}
 	bgep->bootcode_wait = B_TRUE;
 	if (bge_restart(bgep, B_TRUE) != DDI_SUCCESS) {
 		(void) bge_check_acc_handle(bgep, bgep->cfg_handle);
@@ -4535,6 +4550,11 @@ bge_suspend(bge_t *bgep)
 	 * want to implement it, please add the ASF/IPMI related
 	 * code here.
 	 */
+	/* Do not turn an outstanding recovery into a permanent stop. */
+	if (!bgep->rings_live || bgep->bge_chip_state == BGE_CHIP_FAULT) {
+		mutex_exit(bgep->genlock);
+		return (DDI_FAILURE);
+	}
 	bge_stop(bgep);
 	if (bge_phys_idle(bgep) != DDI_SUCCESS) {
 		(void) bge_check_acc_handle(bgep, bgep->io_handle);
