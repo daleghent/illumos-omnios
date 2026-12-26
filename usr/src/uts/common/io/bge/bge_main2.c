@@ -1791,6 +1791,15 @@ bge_m_getcapab(void *arg, mac_capab_t cap, void *cap_data)
 		uint32_t *txflags = cap_data;
 
 		*txflags = HCKSUM_INET_FULL_V4 | HCKSUM_IPHDRCKSUM;
+
+		/*
+		 * The 5717 and 5725 families also checksum TCP and UDP over
+		 * IPv6, pseudo-header included.  bge_ring_tx() checksums the
+		 * packets with extension headers itself.
+		 */
+		if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
+		    DEVICE_5725_SERIES_CHIPSETS(bgep))
+			*txflags |= HCKSUM_INET_FULL_V6;
 		break;
 	}
 

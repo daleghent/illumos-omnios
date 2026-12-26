@@ -317,6 +317,82 @@ bge_pseudo_cksum(uint8_t *buf)
 	*(uint16_t *)buf = htons((uint16_t)cksum);
 }
 
+/*
+ * The chip finds the TCP or UDP header of an IPv6 packet only when it
+ * directly follows the IPv6 header.  For a packet with extension headers,
+ * compute the checksum here, in the frame copied for sending, and return
+ * BGE_CKSUM_DONE so that the chip is not asked to.  A frame that the chip
+ * can do is BGE_CKSUM_HW.  One that has to be done here and cannot be (the
+ * headers do not parse, or do not fit the frame) is BGE_CKSUM_FAIL: sending
+ * it would put a frame with no valid checksum on the wire.  As in
+ * mac_sw_cksum(), the pseudo-header uses ip6_dst.
+ */
+typedef enum {
+	BGE_CKSUM_HW,		/* the chip can do it: leave it to the chip */
+	BGE_CKSUM_DONE,		/* done here: the chip is not to touch it */
+	BGE_CKSUM_FAIL		/* cannot be done at all: do not send */
+} bge_cksum_t;
+
+static bge_cksum_t
+bge_tx_cksum_v6(mblk_t *mp, uint8_t *frame, size_t len)
+{
+	mac_ether_offload_info_t meoi;
+	uint8_t *ip6, *ulp;
+	size_t ulp_off, ulp_len, ext_len, cksum_off, i;
+	uint32_t sum;
+
+	ip6 = frame + sizeof (struct ether_header);
+	if (ip6[6] == IPPROTO_TCP || ip6[6] == IPPROTO_UDP)
+		return (BGE_CKSUM_HW);
+
+	mac_ether_offload_info(mp, &meoi);
+	if ((meoi.meoi_flags & MEOI_L4INFO_SET) == 0 ||
+	    (meoi.meoi_l4proto != IPPROTO_TCP &&
+	    meoi.meoi_l4proto != IPPROTO_UDP))
+		return (BGE_CKSUM_FAIL);
+
+	/*
+	 * <frame> has had any VLAN tag taken out, so it has a plain
+	 * Ethernet header whatever meoi_l2hlen says.
+	 */
+	ulp_off = sizeof (struct ether_header) + meoi.meoi_l3hlen;
+	ext_len = meoi.meoi_l3hlen - sizeof (ip6_t);
+	ulp_len = (ip6[4] << 8) | ip6[5];
+	if (ulp_len < ext_len || ulp_off > len)
+		return (BGE_CKSUM_FAIL);
+	ulp_len -= ext_len;
+	cksum_off = (meoi.meoi_l4proto == IPPROTO_TCP) ?
+	    TCP_CKSUM_OFFSET : UDP_CKSUM_OFFSET;
+	if (ulp_len > len - ulp_off || ulp_len < cksum_off + 2)
+		return (BGE_CKSUM_FAIL);
+
+	ulp = frame + ulp_off;
+	ulp[cksum_off] = 0;
+	ulp[cksum_off + 1] = 0;
+
+	/* Source and destination addresses, length and next header */
+	sum = meoi.meoi_l4proto + (ulp_len >> 16) + (ulp_len & 0xffff);
+	for (i = 8; i < sizeof (ip6_t); i += 2)
+		sum += (ip6[i] << 8) | ip6[i + 1];
+
+	for (i = 0; i + 1 < ulp_len; i += 2)
+		sum += (ulp[i] << 8) | ulp[i + 1];
+	if (ulp_len & 1)
+		sum += ulp[ulp_len - 1] << 8;
+
+	sum = (sum >> 16) + (sum & 0xffff);
+	sum = (sum >> 16) + (sum & 0xffff);
+	sum = ~sum & 0xffff;
+
+	/* A UDP checksum of 0 means "none", which IPv6 does not allow */
+	if (sum == 0 && meoi.meoi_l4proto == IPPROTO_UDP)
+		sum = 0xffff;
+
+	ulp[cksum_off] = sum >> 8;
+	ulp[cksum_off + 1] = sum & 0xff;
+	return (BGE_CKSUM_DONE);
+}
+
 static bge_queue_item_t *
 bge_get_txbuf(bge_t *bgep, send_ring_t *srp)
 {
@@ -348,6 +424,28 @@ bge_get_txbuf(bge_t *bgep, send_ring_t *srp)
 	txbuf_item->next = NULL;
 
 	return (txbuf_item);
+}
+
+/*
+ * Return a chain of tx buffers, linked through <next>, to the push queue
+ */
+static void
+bge_put_txbufs(send_ring_t *srp, bge_queue_item_t *head)
+{
+	bge_queue_item_t *tail;
+	bge_queue_t *txbuf_queue;
+	uint32_t n;
+
+	if (head == NULL)
+		return;
+	for (n = 1, tail = head; tail->next != NULL; tail = tail->next)
+		n++;
+	txbuf_queue = srp->txbuf_push_queue;
+	mutex_enter(txbuf_queue->lock);
+	tail->next = txbuf_queue->head;
+	txbuf_queue->head = head;
+	txbuf_queue->count += n;
+	mutex_exit(txbuf_queue->lock);
 }
 
 /*
@@ -631,6 +729,23 @@ bge_ring_tx(void *arg, mblk_t *mp)
 	 * Retrieve checksum offloading info.
 	 */
 	mac_hcksum_get(mp, NULL, NULL, NULL, NULL, &pflags);
+	if ((pflags & HCK_FULLCKSUM) &&
+	    ntohs(((struct ether_header *)(void *)pbuf)->ether_type) ==
+	    ETHERTYPE_IPV6) {
+		switch (bge_tx_cksum_v6(mp, (uint8_t *)pbuf,
+		    txbuf->copy_len)) {
+		case BGE_CKSUM_DONE:
+			pflags &= ~HCK_FULLCKSUM;
+			break;
+		case BGE_CKSUM_FAIL:
+			bge_put_txbufs(srp, txbuf_item);
+			srp->tx_cksum_drop++;
+			freemsg(mp);
+			return (NULL);
+		default:
+			break;
+		}
+	}
 
 	/*
 	 * Calculate pseudo checksum if needed.

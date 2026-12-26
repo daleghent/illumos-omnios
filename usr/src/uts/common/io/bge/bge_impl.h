@@ -544,6 +544,7 @@ typedef struct send_ring {
 	uint64_t		tx_nobd;
 	uint64_t		tx_nobuf;
 	uint64_t		tx_alloc_fail;
+	uint64_t		tx_cksum_drop;	/* sw cksum failed, dropped */
 
 	/*
 	 * These counters/indexes are manipulated in the transmit

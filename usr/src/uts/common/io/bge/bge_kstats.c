@@ -481,6 +481,8 @@ static const bge_ksindex_t bge_driverinfo[] = {
 
 	{ 27,				"missed_intrs"		},
 
+	{ 28,				"tx_cksum_drop"		},
+
 	{ -1,				NULL			}
 };
 
@@ -550,6 +552,8 @@ bge_driverinfo_update(kstat_t *ksp, int flag)
 	}
 
 	(knp++)->value.ui64 = bgep->missed_intrs;
+
+	(knp++)->value.ui64 = bgep->send[0].tx_cksum_drop;
 	mutex_exit(bgep->genlock);
 
 	return (0);
