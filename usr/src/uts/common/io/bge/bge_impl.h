@@ -474,6 +474,7 @@ typedef struct recv_ring {
  * Send packet structure
  */
 typedef struct send_pkt {
+	boolean_t		vlan;		/* tag stripped, send it in BD */
 	uint16_t		vlan_tci;
 	uint16_t		lso_mss;	/* BD <mss>, 0 if not LSO */
 	uint16_t		lso_flags;	/* BD flags for LSO	*/

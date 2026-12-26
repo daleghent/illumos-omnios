@@ -769,7 +769,7 @@ start_tx:
 		 */
 		txbuf = next_item->item;
 		flags = 0;
-		if (pktp->vlan_tci != 0)
+		if (pktp->vlan)
 			flags |= SBD_FLAG_VLAN_TAG;
 		if (pktp->lso_mss != 0) {
 			flags |= pktp->lso_flags;
@@ -791,7 +791,7 @@ start_tx:
 		 * recycled until the chip has read it.  The first buffer
 		 * starts VLAN_TAGSZ bytes in if its tag was stripped.
 		 */
-		addr_skip = (pktp->vlan_tci != 0) ? VLAN_TAGSZ : 0;
+		addr_skip = pktp->vlan ? VLAN_TAGSZ : 0;
 		while ((txbuf_item = next_item) != NULL) {
 			next_item = txbuf_item->next;
 			txbuf_item->next = NULL;
@@ -815,7 +815,7 @@ start_tx:
 				hw_sbd_p->host_buf_addr = addr;
 				hw_sbd_p->len = bdlen;
 				hw_sbd_p->mss = pktp->lso_mss;
-				if (pktp->vlan_tci != 0)
+				if (pktp->vlan)
 					hw_sbd_p->vlan_tci = pktp->vlan_tci;
 				addr += bdlen;
 				tx_next = NEXT(tx_next, srp->desc.nslots);
@@ -875,6 +875,7 @@ bge_ring_tx(void *arg, mblk_t *mp)
 	send_pkt_t *pktp;
 	uint64_t pkt_slot;
 	uint16_t vlan_tci;
+	boolean_t tagged;
 	uint32_t pflags;
 	uint32_t mss;
 	uint32_t lsoflags;
@@ -924,12 +925,18 @@ bge_ring_tx(void *arg, mblk_t *mp)
 
 	ehp = (void *)pbuf;
 	if (ehp->ether_tpid == htons(ETHERTYPE_VLAN)) {
-		/* Strip the vlan tag */
+		/*
+		 * Strip the vlan tag.  Note that a tag is there apart from
+		 * its value: a tag of zero is still to be sent.
+		 */
+		tagged = B_TRUE;
 		vlan_tci = ntohs(ehp->ether_tci);
 		pbuf = memmove(pbuf + VLAN_TAGSZ, pbuf, 2 * ETHERADDRL);
 		txbuf->copy_len -= VLAN_TAGSZ;
-	} else
+	} else {
+		tagged = B_FALSE;
 		vlan_tci = 0;
+	}
 
 	/*
 	 * Set up an LSO frame for the chip to segment.  The chip checksums
@@ -940,7 +947,7 @@ bge_ring_tx(void *arg, mblk_t *mp)
 	pflags = 0;
 	if (lsoflags != 0) {
 		if (!bge_lso_setup((uint8_t *)pbuf, txbuf->copy_len,
-		    msgdsize(mp) - (vlan_tci != 0 ? VLAN_TAGSZ : 0), mss,
+		    msgdsize(mp) - (tagged ? VLAN_TAGSZ : 0), mss,
 		    &bd_mss, &bd_flags)) {
 			bge_put_txbufs(srp, txbuf_item);
 			srp->tx_lso_drop++;
@@ -988,6 +995,7 @@ bge_ring_tx(void *arg, mblk_t *mp)
 	pktp->txbuf_item = txbuf_item;
 	pktp->lso_mss = bd_mss;
 	pktp->lso_flags = bd_flags;
+	pktp->vlan = tagged;
 	pktp->vlan_tci = vlan_tci;
 	pktp->pflags = pflags;
 	atomic_inc_64(&srp->tx_flow);
