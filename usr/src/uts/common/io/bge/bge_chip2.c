@@ -1198,9 +1198,34 @@ bge_mii_access(bge_t *bgep, bge_regno_t regno, uint16_t data, uint32_t cmd)
 	return ((regval2 & MI_COMMS_DATA_MASK) >> MI_COMMS_DATA_SHIFT);
 }
 
+static int bge_ape_lock(bge_t *bgep, int locknum);
+static void bge_ape_unlock(bge_t *bgep, int locknum);
+
+/*
+ * On chips with an APE, the management firmware also uses the MDIO
+ * interface, so each PHY access is made under the APE PHY lock of this
+ * PCI function.  The lock calls do nothing on chips without an APE.
+ */
+static int
+bge_ape_phy_lock(bge_t *bgep)
+{
+	switch (bgep->pci_func) {
+	case 1:
+		return (BGE_APE_LOCK_PHY1);
+	case 2:
+		return (BGE_APE_LOCK_PHY2);
+	case 3:
+		return (BGE_APE_LOCK_PHY3);
+	default:
+		return (BGE_APE_LOCK_PHY0);
+	}
+}
+
 uint16_t
 bge_mii_get16(bge_t *bgep, bge_regno_t regno)
 {
+	uint16_t data;
+
 	BGE_TRACE(("bge_mii_get16($%p, 0x%lx)",
 	    (void *)bgep, regno));
 
@@ -1210,7 +1235,12 @@ bge_mii_get16(bge_t *bgep, bge_regno_t regno)
 	    (regno == MII_MSCONTROL)))
 		return (0);
 
-	return (bge_mii_access(bgep, regno, 0, MI_COMMS_COMMAND_READ));
+	if (bge_ape_lock(bgep, bge_ape_phy_lock(bgep)) != 0)
+		return ((uint16_t)~0u);
+	data = bge_mii_access(bgep, regno, 0, MI_COMMS_COMMAND_READ);
+	bge_ape_unlock(bgep, bge_ape_phy_lock(bgep));
+
+	return (data);
 }
 
 void
@@ -1225,7 +1255,10 @@ bge_mii_put16(bge_t *bgep, bge_regno_t regno, uint16_t data)
 	    (regno == MII_MSCONTROL)))
 		return;
 
+	if (bge_ape_lock(bgep, bge_ape_phy_lock(bgep)) != 0)
+		return;
 	(void) bge_mii_access(bgep, regno, data, MI_COMMS_COMMAND_WRITE);
+	bge_ape_unlock(bgep, bge_ape_phy_lock(bgep));
 }
 
 uint16_t
@@ -2360,7 +2393,7 @@ bge_ape_send_event(bge_t *bgep, uint32_t event)
 	return 0;
 }
 
-static void
+void
 bge_ape_driver_state_change(bge_t *bgep, int mode)
 {
 	uint32_t event;
@@ -3941,6 +3974,14 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 	}
 
 	/*
+	 * Tell the APE management firmware that the driver is taking
+	 * over the chip, or it goes on managing the MAC as if no driver
+	 * were running.  With ASF on, the ASF code above does this.
+	 */
+	if (!bgep->asf_enabled && enable_dma && asf_mode != ASF_MODE_SHUTDOWN)
+		bge_ape_driver_state_change(bgep, BGE_INIT_RESET);
+
+	/*
 	 * Adapted from Broadcom document 570X-PG102-R, pp 102-116.
 	 * Updated to reflect Broadcom document 570X-PG104-R, pp 146-159.
 	 *
@@ -4111,6 +4152,9 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 #endif
 	if (bgep->asf_enabled)
 		tmp |= MODE_HOST_STACK_UP;
+	/* Keep the bits that the APE firmware set; see MODE_APE_BITS */
+	if (bgep->ape_enabled)
+		tmp |= bge_reg_get32(bgep, MODE_CONTROL_REG) & MODE_APE_BITS;
 	bge_reg_put32(bgep, MODE_CONTROL_REG, tmp);
 
 	bge_ape_unlock(bgep, BGE_APE_LOCK_GRC);
@@ -4231,6 +4275,14 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 			}
 		}
 	}
+
+	/*
+	 * After the reset at attach or detach, tell the APE management
+	 * firmware that no driver is running, so that it manages the MAC.
+	 */
+	if (!bgep->asf_enabled &&
+	    (!enable_dma || asf_mode == ASF_MODE_SHUTDOWN))
+		bge_ape_driver_state_change(bgep, BGE_SHUTDOWN_RESET);
 
 	/*
 	 * Record the new state
@@ -4609,9 +4661,16 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	bge_reg_put32(bgep, MAC_RX_MTU_SIZE_REG, mtu);
 
 	/*
-	 * Step 50: configure the IPG et al
+	 * Step 50: configure the IPG et al, keeping the fields that the
+	 * management firmware sets on the 5720, 5725 and 5727.
 	 */
-	bge_reg_put32(bgep, MAC_TX_LENGTHS_REG, MAC_TX_LENGTHS_DEFAULT);
+	regval = MAC_TX_LENGTHS_DEFAULT;
+	if (bgep->chipid.device == DEVICE_ID_5720 ||
+	    DEVICE_5725_SERIES_CHIPSETS(bgep)) {
+		regval |= bge_reg_get32(bgep, MAC_TX_LENGTHS_REG) &
+		    (MAC_TX_LENGTHS_JMB_FRM_LEN | MAC_TX_LENGTHS_CNT_DN_VAL);
+	}
+	bge_reg_put32(bgep, MAC_TX_LENGTHS_REG, regval);
 
 	/*
 	 * Step 51: configure the default Rx Return Ring

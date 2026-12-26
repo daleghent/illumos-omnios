@@ -1191,6 +1191,7 @@ uint32_t bge_ape_get32(bge_t *bgep, bge_regno_t regno);
 void bge_ape_put32(bge_t *bgep, bge_regno_t regno, uint32_t value);
 void bge_mbx_put(bge_t *bgep, bge_regno_t regno, uint64_t value);
 void bge_ape_lock_init(bge_t *bgep);
+void bge_ape_driver_state_change(bge_t *bgep, int mode);
 int bge_ape_scratchpad_read(bge_t *bgep, uint32_t *data, uint32_t base_off, uint32_t lenToRead);
 int bge_ape_scratchpad_write(bge_t *bgep, uint32_t dstoff, uint32_t *data, uint32_t lenToWrite);
 int bge_nvmem_read32(bge_t *bgep, bge_regno_t addr, uint32_t *dp);

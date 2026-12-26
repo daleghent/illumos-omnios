@@ -401,6 +401,11 @@ bge_stop(bge_t *bgep)
 		bgep->asf_pseudostop = B_TRUE;
 	} else {
 		bge_chip_stop(bgep, B_FALSE);
+		/*
+		 * Hand the MAC back to the APE management firmware
+		 * while the interface is down.
+		 */
+		bge_ape_driver_state_change(bgep, BGE_SHUTDOWN_RESET);
 	}
 
 	BGE_DEBUG(("bge_stop($%p) done", (void *)bgep));
@@ -3681,7 +3686,6 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 		    PCISTATE_ALLOW_APE_SHMEM_WR | PCISTATE_ALLOW_APE_PSPACE_WR;
 		pci_config_put32(bgep->cfg_handle,
 		    PCI_CONF_BGE_PCISTATE, pci_state_reg);
-		bge_ape_lock_init(bgep);
 	}
 
 #ifdef __sparc
@@ -3815,6 +3819,14 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 			    CPMU_STATUS_FUNC_NUM_SHIFT);
 		}
 	}
+
+	/*
+	 * Clear any stale APE locks.  This needs the function number, as
+	 * each function has its own bit in the GRC, MEM and GPIO lock
+	 * grant registers.
+	 */
+	if (bgep->ape_enabled)
+		bge_ape_lock_init(bgep);
 
 	err = bge_alloc_bufs(bgep);
 	if (err != DDI_SUCCESS) {

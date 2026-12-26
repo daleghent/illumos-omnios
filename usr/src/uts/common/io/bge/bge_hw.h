@@ -919,6 +919,11 @@ extern "C" {
 #define	MAC_RX_MTU_DEFAULT		0x000005f2	/* 1522	*/
 #define	MAC_TX_LENGTHS_REG		0x0464
 #define	MAC_TX_LENGTHS_DEFAULT		0x00002620
+/*
+ * 5720, 5725 and 5727: the management firmware sets these fields
+ */
+#define	MAC_TX_LENGTHS_JMB_FRM_LEN	0x00ff0000
+#define	MAC_TX_LENGTHS_CNT_DN_VAL	0xff000000
 
 /*
  * MII access registers
@@ -1431,6 +1436,20 @@ extern "C" {
 #define	MODE_WORD_SWAP_NONFRAME		0x00000004
 #define	MODE_BYTE_SWAP_NONFRAME		0x00000002
 #define	MODE_UPDATE_ON_COAL_ONLY	0x00000001
+
+/*
+ * Chips with an APE: the APE firmware sets these bits for traffic
+ * between the host and the BMC (0x8000 is MODE_FORCE_32_BIT_PCI on
+ * older chips)
+ */
+#define	MODE_HTX2B_ENABLE		0x00040000
+#define	MODE_B2HRX_ENABLE		0x00008000
+#define	MODE_WORD_SWAP_B2HRX_DATA	0x00000080
+#define	MODE_BYTE_SWAP_B2HRX_DATA	0x00000040
+#define	MODE_APE_BITS			(MODE_HTX2B_ENABLE |	\
+					MODE_B2HRX_ENABLE |	\
+					MODE_WORD_SWAP_B2HRX_DATA |	\
+					MODE_BYTE_SWAP_B2HRX_DATA)
 
 /*
  * Miscellaneous Configuration Register
