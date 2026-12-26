@@ -738,6 +738,26 @@ bge_eee_cap(bge_t * bgep)
 	return (B_FALSE);
 }
 
+/*
+ * The EEE mode register for the current setting, with LPI requests off.
+ * bge_eee_enable() turns those on once the link has negotiated EEE.
+ */
+static uint32_t
+bge_eee_mode(bge_t *bgep)
+{
+	uint32_t val;
+
+	if (!bgep->chipid.eee)
+		return (0);
+
+	val = EEE_MODE_ERLY_L1_XIT_DET | EEE_MODE_LPI_IN_TX |
+	    EEE_MODE_LPI_IN_RX | EEE_MODE_EEE_ENABLE;
+	if (bgep->chipid.device != DEVICE_ID_5717)
+		val |= EEE_MODE_SND_IDX_DET_EN;
+
+	return (val);
+}
+
 void
 bge_eee_init(bge_t * bgep)
 {
@@ -760,19 +780,7 @@ bge_eee_init(bge_t * bgep)
 
 	bge_reg_put32(bgep, EEE_CONTROL_REG, EEE_CONTROL_EXIT_20_1_US);
 
-	val = EEE_MODE_ERLY_L1_XIT_DET | EEE_MODE_LPI_IN_TX |
-	    EEE_MODE_LPI_IN_RX | EEE_MODE_EEE_ENABLE;
-
-	if (bgep->chipid.device != DEVICE_ID_5717)
-		val |= EEE_MODE_SND_IDX_DET_EN;
-
-	//val |= EEE_MODE_APE_TX_DET_EN;
-
-	if (!bgep->chipid.eee) {
-		val = 0;
-	}
-
-	bge_reg_put32(bgep, EEE_MODE_REG, val);
+	bge_reg_put32(bgep, EEE_MODE_REG, bge_eee_mode(bgep));
 
 	/* Set EEE timer debounce values */
 
@@ -790,7 +798,6 @@ bge_eee_init(bge_t * bgep)
 int
 bge_eee_autoneg(bge_t * bgep, boolean_t adv_100fdx, boolean_t adv_1000fdx)
 {
-	uint32_t val;
 	uint16_t mii_val;
 	int err;
 
@@ -802,10 +809,11 @@ bge_eee_autoneg(bge_t * bgep, boolean_t adv_100fdx, boolean_t adv_1000fdx)
 		return (0);
 	}
 
-	/* Disable LPI Requests */
-	val = bge_reg_get32(bgep, EEE_MODE_REG);
-	val &= ~EEE_MODE_LPI_ENABLE;
-	bge_reg_put32(bgep, EEE_MODE_REG, val);
+	/*
+	 * Disable LPI requests, and apply a change of the _adv_cap_eee
+	 * property since the chip was started.
+	 */
+	bge_reg_put32(bgep, EEE_MODE_REG, bge_eee_mode(bgep));
 
 	if (!bge_phy_dsp_begin(bgep)) {
 		BGE_REPORT((bgep, "EEE setup failed: PHY not accessible"));
@@ -863,6 +871,27 @@ done:
 	return (err);
 }
 
+/*
+ * Read register <regno> of the PHY's autonegotiation MMD.
+ */
+static int
+bge_an_mmd_get16(bge_t *bgep, uint16_t regno, uint16_t *valp)
+{
+	int err;
+
+	if ((err = bge_mii_hold(bgep)) != 0)
+		return (err);
+	if ((err = bge_mii_put16_st(bgep, MII_MMD_CTRL, MDIO_MMD_AN)) == 0 &&
+	    (err = bge_mii_put16_st(bgep, MII_MMD_ADDRESS_DATA,
+	    regno)) == 0 &&
+	    (err = bge_mii_put16_st(bgep, MII_MMD_CTRL,
+	    MII_MMD_CTRL_DATA_NOINC | MDIO_MMD_AN)) == 0)
+		err = bge_mii_get16_st(bgep, MII_MMD_ADDRESS_DATA, valp);
+	bge_mii_release(bgep);
+
+	return (err);
+}
+
 void
 bge_eee_adjust(bge_t * bgep)
 {
@@ -902,18 +931,9 @@ bge_eee_adjust(bge_t * bgep)
 		}
 
 		/* An incomplete indirect read cannot authorize LPI. */
-		mii_val = 0;
-		if (bge_mii_hold(bgep) == 0) {
-			if (bge_mii_put16_st(bgep, MII_MMD_CTRL,
-			    MDIO_MMD_AN) == 0 &&
-			    bge_mii_put16_st(bgep, MII_MMD_ADDRESS_DATA,
-			    EEE_CL45_D7_RESULT_STAT) == 0 &&
-			    bge_mii_put16_st(bgep, MII_MMD_CTRL,
-			    MII_MMD_CTRL_DATA_NOINC | MDIO_MMD_AN) == 0)
-				(void) bge_mii_get16_st(bgep,
-				    MII_MMD_ADDRESS_DATA, &mii_val);
-			bge_mii_release(bgep);
-		}
+		if (bge_an_mmd_get16(bgep, EEE_CL45_D7_RESULT_STAT,
+		    &mii_val) != 0)
+			mii_val = 0;
 
 		/* Enable EEE LPI request if EEE negotiated */
 		if ((mii_val == EEE_CL45_D7_RESULT_STAT_LP_1000T) ||
@@ -1225,7 +1245,7 @@ bge_check_copper(bge_t *bgep, boolean_t recheck)
 	uint16_t aux;
 	uint_t mode;
 	boolean_t linkup;
-	uint16_t confirm, partner = 0, gigabit = 0;
+	uint16_t confirm, partner = 0, gigabit = 0, eee = 0;
 
 	/*
 	 * Acknowledge the MAC event even when the PHY is busy.  Take one
@@ -1293,6 +1313,10 @@ bge_check_copper(bge_t *bgep, boolean_t recheck)
 			goto retry;
 		if (bge_mii_get16_st(bgep, MII_AN_LPABLE, &partner) != 0)
 			goto retry;
+		/* This is only reported, so a failure does not matter. */
+		if (bge_eee_cap(bgep) &&
+		    bge_an_mmd_get16(bgep, MDIO_AN_EEE_LPABLE, &eee) != 0)
+			eee = 0;
 	}
 	if (bge_mii_get16_st(bgep, MII_STATUS, &confirm) != 0 ||
 	    confirm != mii_status)
@@ -1315,6 +1339,7 @@ bge_check_copper(bge_t *bgep, boolean_t recheck)
 	bgep->param_lp_10hdx = B_FALSE;
 	bgep->param_lp_pause = B_FALSE;
 	bgep->param_lp_asym_pause = B_FALSE;
+	bgep->param_lp_eee = B_FALSE;
 	bgep->param_link_autoneg = B_FALSE;
 	bgep->param_link_tx_pause = B_FALSE;
 	if (bgep->param_adv_autoneg)
@@ -1343,6 +1368,9 @@ bge_check_copper(bge_t *bgep, boolean_t recheck)
 		bgep->param_lp_10hdx = BIS(aux, MII_ABILITY_10BASE_T);
 		bgep->param_lp_pause = BIS(aux, MII_ABILITY_PAUSE);
 		bgep->param_lp_asym_pause = BIS(aux, MII_ABILITY_ASMPAUSE);
+
+		bgep->param_lp_eee = (eee & (EEE_CL45_D7_RESULT_STAT_LP_100TX |
+		    EEE_CL45_D7_RESULT_STAT_LP_1000T)) != 0;
 	}
 
 	/*

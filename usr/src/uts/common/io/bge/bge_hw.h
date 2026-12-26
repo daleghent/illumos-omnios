@@ -1345,6 +1345,7 @@ extern "C" {
 
 #define MDIO_MMD_AN			0x0007
 #define MDIO_AN_EEE_ADV			0x003c
+#define	MDIO_AN_EEE_LPABLE		0x003d
 
 /*
  * Host Coalescing Engine Control Registers

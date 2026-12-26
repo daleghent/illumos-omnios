@@ -339,9 +339,34 @@ preserved when the MTU changes.
 .LP
 The driver supports IEEE 802.3az Energy Efficient Ethernet at 100 and 1000 Mbps
 on the copper ports of the BCM5717, 5718, 5719, 5720, 5724, 5725, and 5727. The
-first stepping of the BCM5717 (A0) does not support it. Energy Efficient
-Ethernet is disabled by default. To enable it, set the \fBbge-eee\fR property to
-1 in \fBbge.conf\fR.
+first stepping of the BCM5717 (A0) does not support it. The read-only
+\fB_cap_eee\fR link property is 1 if the interface supports Energy Efficient
+Ethernet and 0 if it does not.
+.sp
+.LP
+Energy Efficient Ethernet is disabled by default. To enable it on an interface,
+set its \fB_adv_cap_eee\fR link property to 1. For example, on \fBbge0\fR:
+.sp
+.in +2
+.nf
+# dladm set-linkprop -p _adv_cap_eee=1 bge0
+.fi
+.in -2
+
+.sp
+.LP
+The driver then advertises Energy Efficient Ethernet at each full-duplex speed
+that it advertises, and uses it only if the link partner advertises it too. The
+read-only \fB_lp_cap_eee\fR link property is 1 if the link partner advertises
+Energy Efficient Ethernet. It is 0 if the link partner does not, if the link is
+down, or if the interface itself does not support Energy Efficient Ethernet.
+.sp
+.LP
+Changing the \fB_adv_cap_eee\fR property restarts auto-negotiation, so the link
+goes down for a few seconds. The property has no effect if auto-negotiation is
+disabled. The \fBeee\fR statistic is 1 while the chip is allowed to put the
+link into its low power state. All three properties are private \fBdladm\fR(8)
+properties.
 .SS "Loopback"
 .sp
 .LP
@@ -448,16 +473,6 @@ for the other. These properties override \fBtransfer-speed\fR and the
 .RS 27n
 The MTU, from 1500 to 9000 bytes. The default is 1500, which is also used if the
 value is out of range or the device does not support Jumbo Frames.
-.RE
-
-.sp
-.ne 2
-.na
-\fBbge-eee\fR
-.ad
-.RS 27n
-Set to 1 to enable Energy Efficient Ethernet on devices that support it. The
-default is 0.
 .RE
 
 .sp

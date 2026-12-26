@@ -136,7 +136,7 @@ static int		bge_set_priv_prop(bge_t *, const char *, uint_t,
     const void *, boolean_t *);
 static int		bge_get_priv_prop(bge_t *, const char *, uint_t,
     void *);
-static void		bge_priv_propinfo(const char *,
+static void		bge_priv_propinfo(bge_t *, const char *,
     mac_prop_info_handle_t);
 
 static mac_callbacks_t bge_m_callbacks = {
@@ -157,8 +157,11 @@ static mac_callbacks_t bge_m_callbacks = {
 
 char *bge_priv_prop[] = {
 	"_adv_asym_pause_cap",
+	"_adv_cap_eee",
 	"_adv_pause_cap",
+	"_cap_eee",
 	"_drain_max",
+	"_lp_cap_eee",
 	"_msi_cnt",
 	"_rx_intr_coalesce_blank_time",
 	"_tx_intr_coalesce_blank_time",
@@ -806,6 +809,7 @@ bge_m_setprop(void *barg, const char *pr_name, mac_prop_id_t pr_num,
 	uint_t adv_1000fdx, adv_1000hdx, adv_100fdx, adv_100hdx;
 	uint_t adv_10fdx, adv_10hdx, adv_autoneg, adv_pause, adv_asym_pause;
 	uint_t link_rx_pause, link_tx_pause, drain_max, msi_cnt;
+	uint32_t adv_eee;
 
 	mutex_enter(bgep->genlock);
 	if (bgep->param_loop_mode != BGE_LOOP_NONE &&
@@ -856,6 +860,7 @@ bge_m_setprop(void *barg, const char *pr_name, mac_prop_id_t pr_num,
 	link_tx_pause = bgep->param_link_tx_pause;
 	drain_max = bgep->param_drain_max;
 	msi_cnt = bgep->param_msi_cnt;
+	adv_eee = bgep->chipid.eee;
 
 	switch (pr_num) {
 		case MAC_PROP_EN_1000FDX_CAP:
@@ -1032,6 +1037,7 @@ bge_m_setprop(void *barg, const char *pr_name, mac_prop_id_t pr_num,
 		bgep->param_link_tx_pause = link_tx_pause;
 		bgep->param_drain_max = drain_max;
 		bgep->param_msi_cnt = msi_cnt;
+		bgep->chipid.eee = adv_eee;
 		err = EIO;
 		if (!bge_program_prop(bgep) &&
 		    bgep->bge_chip_state == BGE_CHIP_RUNNING) {
@@ -1224,7 +1230,7 @@ bge_m_propinfo(void *barg, const char *pr_name, mac_prop_id_t pr_num,
 		break;
 
 	case MAC_PROP_PRIVATE:
-		bge_priv_propinfo(pr_name, prh);
+		bge_priv_propinfo(bgep, pr_name, prh);
 		break;
 	}
 
@@ -1271,6 +1277,23 @@ bge_set_priv_prop(bge_t *bgep, const char *pr_name, uint_t pr_valsize,
 		}
 		return (err);
 	}
+	if (strcmp(pr_name, "_adv_cap_eee") == 0) {
+		if (!bge_eee_cap(bgep))
+			return (ENOTSUP);
+		if (bgep->param_loop_mode != BGE_LOOP_NONE)
+			return (EBUSY);
+		if (ddi_strtol(pr_val, (char **)NULL, 0, &result) != 0 ||
+		    result < 0 || result > 1)
+			return (EINVAL);
+		if ((bgep->chipid.eee != 0) != (result != 0)) {
+			bgep->chipid.eee = (uint32_t)result;
+			*reprogram = B_TRUE;
+		}
+		return (0);
+	}
+	if (strcmp(pr_name, "_cap_eee") == 0 ||
+	    strcmp(pr_name, "_lp_cap_eee") == 0)
+		return (ENOTSUP);	/* read-only */
 	if (strcmp(pr_name, "_drain_max") == 0) {
 
 		/*
@@ -1381,6 +1404,12 @@ bge_get_priv_prop(bge_t *bge, const char *pr_name, uint_t pr_valsize,
 		value = bge->param_adv_pause;
 	else if (strcmp(pr_name, "_adv_asym_pause_cap") == 0)
 		value = bge->param_adv_asym_pause;
+	else if (strcmp(pr_name, "_adv_cap_eee") == 0)
+		value = (bge->chipid.eee != 0 && bge_eee_cap(bge));
+	else if (strcmp(pr_name, "_cap_eee") == 0)
+		value = bge_eee_cap(bge) ? 1 : 0;
+	else if (strcmp(pr_name, "_lp_cap_eee") == 0)
+		value = (bge->link_state == LINK_STATE_UP && bge->param_lp_eee);
 	else if (strcmp(pr_name, "_drain_max") == 0)
 		value = bge->param_drain_max;
 	else if (strcmp(pr_name, "_msi_cnt") == 0)
@@ -1401,16 +1430,26 @@ bge_get_priv_prop(bge_t *bge, const char *pr_name, uint_t pr_valsize,
 }
 
 static void
-bge_priv_propinfo(const char *pr_name, mac_prop_info_handle_t mph)
+bge_priv_propinfo(bge_t *bgep, const char *pr_name, mac_prop_info_handle_t mph)
 {
 	char valstr[64];
 	int value;
+
+	if (strcmp(pr_name, "_cap_eee") == 0 ||
+	    strcmp(pr_name, "_lp_cap_eee") == 0) {
+		mac_prop_info_set_perm(mph, MAC_PROP_PERM_READ);
+		return;
+	}
 
 	if (strcmp(pr_name, "_adv_pause_cap") == 0)
 		value = 1;
 	else if (strcmp(pr_name, "_adv_asym_pause_cap") == 0)
 		value = 1;
-	else if (strcmp(pr_name, "_drain_max") == 0)
+	else if (strcmp(pr_name, "_adv_cap_eee") == 0) {
+		value = 0;
+		if (!bge_eee_cap(bgep))
+			mac_prop_info_set_perm(mph, MAC_PROP_PERM_READ);
+	} else if (strcmp(pr_name, "_drain_max") == 0)
 		value = 64;
 	else if (strcmp(pr_name, "_msi_cnt") == 0)
 		value = 0;

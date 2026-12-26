@@ -711,7 +711,7 @@ typedef struct {
 
 	uint32_t		rx_rings;	/* from bge.conf	*/
 	uint32_t		tx_rings;	/* from bge.conf	*/
-	uint32_t		eee;		/* from bge.conf	*/
+	uint32_t		eee;		/* EEE advertised	*/
 	uint32_t		default_mtu;	/* from bge.conf	*/
 
 	uint64_t		hw_mac_addr;	/* from chip register	*/
@@ -1071,7 +1071,8 @@ typedef struct bge {
 				param_adv_asym_pause:1,
 				param_link_rx_pause:1,
 				param_link_tx_pause:1,
-				param_pad_to_32:2;
+				param_lp_eee:1,
+				param_pad_to_32:1;
 
 	uint32_t		param_loop_mode;
 	uint32_t		param_msi_cnt;
@@ -1380,6 +1381,7 @@ void bge_intr_disable(bge_t *bgep);
 int bge_reprogram(bge_t *);
 
 /* bge_mii.c */
+boolean_t bge_eee_cap(bge_t *bgep);
 void bge_eee_init(bge_t *bgep);
 void bge_eee_enable(bge_t * bgep);
 int bge_phys_init(bge_t *bgep);
