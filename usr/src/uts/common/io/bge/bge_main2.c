@@ -715,6 +715,7 @@ bge_m_setprop(void *barg, const char *pr_name, mac_prop_id_t pr_num,
 	int err = 0;
 	uint32_t cur_mtu, new_mtu;
 	uint32_t rx_rings, tx_rings;
+	uint32_t rx_ticks, rx_count, tx_ticks, tx_count;
 	link_flowctrl_t fl;
 
 	mutex_enter(bgep->genlock);
@@ -824,12 +825,24 @@ reprogram:
 			 */
 			rx_rings = bgep->chipid.rx_rings;
 			tx_rings = bgep->chipid.tx_rings;
+			rx_ticks = bgep->chipid.rx_ticks_norm;
+			rx_count = bgep->chipid.rx_count_norm;
+			tx_ticks = bgep->chipid.tx_ticks_norm;
+			tx_count = bgep->chipid.tx_count_norm;
 			if (bge_chip_id_init(bgep)) {
 				err = EINVAL;
 				break;
 			}
 			bgep->chipid.rx_rings = rx_rings;
 			bgep->chipid.tx_rings = tx_rings;
+			/*
+			 * bge_chip_id_init() loads the default coalescing
+			 * values, and the administrator may have changed them.
+			 */
+			bgep->chipid.rx_ticks_norm = rx_ticks;
+			bgep->chipid.rx_count_norm = rx_count;
+			bgep->chipid.tx_ticks_norm = tx_ticks;
+			bgep->chipid.tx_count_norm = tx_count;
 			bgep->bge_dma_error = B_TRUE;
 			bgep->manual_reset = B_TRUE;
 			/*
@@ -1160,7 +1173,12 @@ bge_set_priv_prop(bge_t *bgep, const char *pr_name, uint_t pr_valsize,
 	if (strcmp(pr_name, "_rx_intr_coalesce_blank_time") == 0) {
 		if (ddi_strtol(pr_val, (char **)NULL, 0, &result) != 0)
 			return (EINVAL);
-		if (result < 0)
+		/*
+		 * With a coalescing time of 0 the chip interrupts only
+		 * when the frame count is reached, so a lone frame waits
+		 * for the forced update in bge_chip_cyclic().
+		 */
+		if (result <= 0 || result > BGE_COALESCE_TICKS_MAX)
 			err = EINVAL;
 		else {
 			bgep->chipid.rx_ticks_norm = (uint32_t)result;
@@ -1173,7 +1191,7 @@ bge_set_priv_prop(bge_t *bgep, const char *pr_name, uint_t pr_valsize,
 		if (ddi_strtol(pr_val, (char **)NULL, 0, &result) != 0)
 			return (EINVAL);
 
-		if (result < 0)
+		if (result < 0 || result > BGE_COALESCE_FRAMES_MAX)
 			err = EINVAL;
 		else {
 			bgep->chipid.rx_count_norm = (uint32_t)result;
@@ -1184,7 +1202,12 @@ bge_set_priv_prop(bge_t *bgep, const char *pr_name, uint_t pr_valsize,
 	if (strcmp(pr_name, "_tx_intr_coalesce_blank_time") == 0) {
 		if (ddi_strtol(pr_val, (char **)NULL, 0, &result) != 0)
 			return (EINVAL);
-		if (result < 0)
+		/*
+		 * With a coalescing time of 0 the chip interrupts only
+		 * when the frame count is reached, so a lone frame waits
+		 * for the forced update in bge_chip_cyclic().
+		 */
+		if (result <= 0 || result > BGE_COALESCE_TICKS_MAX)
 			err = EINVAL;
 		else {
 			bgep->chipid.tx_ticks_norm = (uint32_t)result;
@@ -1197,7 +1220,7 @@ bge_set_priv_prop(bge_t *bgep, const char *pr_name, uint_t pr_valsize,
 		if (ddi_strtol(pr_val, (char **)NULL, 0, &result) != 0)
 			return (EINVAL);
 
-		if (result < 0)
+		if (result < 0 || result > BGE_COALESCE_FRAMES_MAX)
 			err = EINVAL;
 		else {
 			bgep->chipid.tx_count_norm = (uint32_t)result;

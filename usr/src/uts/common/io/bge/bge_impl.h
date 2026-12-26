@@ -235,6 +235,13 @@ extern int secpolicy_net_config(const cred_t *, boolean_t);
  * to four return rings (RSS), one per MSI-X vector after vector 0.
  */
 #define	BGE_RSS_RINGS_MAX		4
+
+/*
+ * Limits for the interrupt coalescing tunables, which the chip registers
+ * hold in 10 and 8 bits: a larger value would be cut short, or wrap to 0.
+ */
+#define	BGE_COALESCE_TICKS_MAX		1023
+#define	BGE_COALESCE_FRAMES_MAX		255
 #define	BGE_INTR_VECS_MAX		(BGE_RSS_RINGS_MAX + 1)
 
 #define	BGE_SEND_BUFF_SIZE_DEFAULT	1536
