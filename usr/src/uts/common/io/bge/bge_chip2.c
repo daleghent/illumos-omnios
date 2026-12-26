@@ -350,6 +350,7 @@ bge_chip_cfg_init(bge_t *bgep, chip_id_t *cidp, boolean_t enable_dma)
 	 * byte-swapped value to it. So we just write zero first for simplicity.
 	 */
 	cidp->device = pci_config_get16(handle, PCI_CONF_DEVID);
+	cidp->device = BGE_EFFECTIVE_DEVICE(cidp->device);
 	if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
 	    DEVICE_5725_SERIES_CHIPSETS(bgep) ||
 	    DEVICE_57765_SERIES_CHIPSETS(bgep)) {
@@ -379,12 +380,6 @@ bge_chip_cfg_init(bge_t *bgep, chip_id_t *cidp, boolean_t enable_dma)
 	cidp->revision = pci_config_get8(handle, PCI_CONF_REVID);
 	cidp->clsize = pci_config_get8(handle, PCI_CONF_CACHE_LINESZ);
 	cidp->latency = pci_config_get8(handle, PCI_CONF_LATENCY_TIMER);
-
-	/* 5717 C0 is treated just like 5720 A0 */
-	if (pci_config_get16(bgep->cfg_handle, PCI_CONF_DEVID) ==
-	    DEVICE_ID_5717_C0) {
-		cidp->device = DEVICE_ID_5720;
-	}
 
 	BGE_DEBUG(("bge_chip_cfg_init: %s bus is %s and %s; #INTA is %s",
 	    cidp->businfo & PCISTATE_BUS_IS_PCI ? "PCI" : "PCI-X",

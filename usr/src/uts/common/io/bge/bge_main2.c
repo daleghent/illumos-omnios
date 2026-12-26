@@ -3656,6 +3656,7 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 
 	cidp = &bgep->chipid;
 	cidp->device = pci_config_get16(bgep->cfg_handle, PCI_CONF_DEVID);
+	cidp->device = BGE_EFFECTIVE_DEVICE(cidp->device);
 	if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
 	    DEVICE_5725_SERIES_CHIPSETS(bgep)) {
 		err = ddi_regs_map_setup(devinfo, BGE_PCI_APEREGS_RNUMBER,

@@ -210,6 +210,10 @@ extern "C" {
 		(bgep->chipid.device == DEVICE_ID_5752M) ||\
 		(bgep->chipid.device == DEVICE_ID_5789))
 
+/* The 5717 C0 has the programming model of a 5720 A0. */
+#define	BGE_EFFECTIVE_DEVICE(id)	\
+	((id) == DEVICE_ID_5717_C0 ? DEVICE_ID_5720 : (id))
+
 #define	DEVICE_5717_SERIES_CHIPSETS(bgep) \
 		((bgep->chipid.device == DEVICE_ID_5717) ||\
 		(bgep->chipid.device == DEVICE_ID_5718) ||\
