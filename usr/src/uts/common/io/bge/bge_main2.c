@@ -75,7 +75,7 @@ static int bge_remmac(void *, const uint8_t *);
 /*
  * Describes the chip's DMA engine
  */
-static ddi_dma_attr_t dma_attr = {
+static const ddi_dma_attr_t bge_dma_template = {
 	DMA_ATTR_V0,			/* dma_attr_version	*/
 	0x0000000000000000ull,		/* dma_attr_addr_lo	*/
 	0xFFFFFFFFFFFFFFFFull,		/* dma_attr_addr_hi	*/
@@ -93,7 +93,7 @@ static ddi_dma_attr_t dma_attr = {
 /*
  * PIO access attributes for registers
  */
-static ddi_device_acc_attr_t bge_reg_accattr = {
+static const ddi_device_acc_attr_t bge_reg_template = {
 	DDI_DEVICE_ATTR_V1,
 	DDI_NEVERSWAP_ACC,
 	DDI_STRICTORDER_ACC,
@@ -2298,12 +2298,24 @@ static int
 bge_alloc_dma_mem(bge_t *bgep, size_t memsize, ddi_device_acc_attr_t *attr_p,
 	uint_t dma_flags, dma_area_t *dma_p)
 {
+	ddi_dma_attr_t dma_attr = bge_dma_template;
 	caddr_t va;
 	int err;
 
 	BGE_TRACE(("bge_alloc_dma_mem($%p, %ld, $%p, 0x%x, $%p)",
 	    (void *)bgep, memsize, attr_p, dma_flags, dma_p));
 
+	/*
+	 * Ordering applies only to this data allocation.  Neither a failed
+	 * allocation nor another port can change descriptor attributes.
+	 */
+	if (bgep->fm_capabilities == 0)
+		dma_attr.dma_attr_flags &= ~DDI_DMA_FLAGERR;
+	if (attr_p == &bge_data_accattr && bge_relaxed_ordering &&
+	    !DEVICE_5717_SERIES_CHIPSETS(bgep) &&
+	    !DEVICE_5725_SERIES_CHIPSETS(bgep) &&
+	    !DEVICE_57765_SERIES_CHIPSETS(bgep))
+		dma_attr.dma_attr_flags |= DDI_DMA_RELAXED_ORDERING;
 	/*
 	 * Allocate handle
 	 */
@@ -2863,8 +2875,8 @@ bge_alloc_txbuf_array(bge_t *bgep, send_ring_t *srp)
  * This function allocates all the transmit and receive buffers
  * and descriptors, in four chunks.
  */
-int
-bge_alloc_bufs(bge_t *bgep)
+static int
+bge_alloc_bufs_chunks(bge_t *bgep)
 {
 	dma_area_t area;
 	size_t rxbuffsize;
@@ -2907,16 +2919,6 @@ bge_alloc_bufs(bge_t *bgep)
 	    BGE_STATUS_PADDING);
 
 	/*
-	 * Enable PCI relaxed ordering only for RX/TX data buffers
-	 */
-	if (!(DEVICE_5717_SERIES_CHIPSETS(bgep) ||
-	    DEVICE_5725_SERIES_CHIPSETS(bgep) ||
-	    DEVICE_57765_SERIES_CHIPSETS(bgep))) {
-		if (bge_relaxed_ordering)
-			dma_attr.dma_attr_flags |= DDI_DMA_RELAXED_ORDERING;
-	}
-
-	/*
 	 * Allocate memory & handles for RX buffers
 	 */
 	ASSERT((rxbuffsize % BGE_SPLIT) == 0);
@@ -2945,13 +2947,6 @@ bge_alloc_bufs(bge_t *bgep)
 	BGE_DEBUG(("DMA ALLOC: allocated %d chunks for Tx Buffers (txbuffsize = %d)",
 	           txbuffsize/BGE_SPLIT,
 	           txbuffsize));
-
-	if (!(DEVICE_5717_SERIES_CHIPSETS(bgep) ||
-	    DEVICE_5725_SERIES_CHIPSETS(bgep) ||
-	    DEVICE_57765_SERIES_CHIPSETS(bgep))) {
-		/* no relaxed ordering for descriptors rings? */
-		dma_attr.dma_attr_flags &= ~DDI_DMA_RELAXED_ORDERING;
-	}
 
 	/*
 	 * Allocate memory & handles for receive return rings
@@ -3256,6 +3251,22 @@ bge_alloc_bufs(bge_t *bgep)
 	return (DDI_SUCCESS);
 }
 
+/*
+ * Allocate all the DMA memory, or none of it: a failure part way through
+ * leaves nothing for the caller to free, as PROGRESS_BUFS is only set when
+ * the whole allocation has worked.
+ */
+int
+bge_alloc_bufs(bge_t *bgep)
+{
+	int err;
+
+	err = bge_alloc_bufs_chunks(bgep);
+	if (err != DDI_SUCCESS)
+		bge_free_bufs(bgep);
+	return (err);
+}
+
 #undef	BGE_DBG
 #define	BGE_DBG		BGE_DBG_INIT	/* debug flag for this code	*/
 
@@ -3439,9 +3450,6 @@ bge_fm_init(bge_t *bgep)
 
 	/* Only register with IO Fault Services if we have some capability */
 	if (bgep->fm_capabilities) {
-		bge_reg_accattr.devacc_attr_access = DDI_FLAGERR_ACC;
-		dma_attr.dma_attr_flags = DDI_DMA_FLAGERR;
-
 		/* Register capabilities with IO Fault Services */
 		ddi_fm_init(bgep->devinfo, &bgep->fm_capabilities, &iblk);
 
@@ -3458,13 +3466,6 @@ bge_fm_init(bge_t *bgep)
 		if (DDI_FM_ERRCB_CAP(bgep->fm_capabilities))
 			ddi_fm_handler_register(bgep->devinfo,
 			    bge_fm_error_cb, (void*) bgep);
-	} else {
-		/*
-		 * These fields have to be cleared of FMA if there are no
-		 * FMA capabilities at runtime.
-		 */
-		bge_reg_accattr.devacc_attr_access = DDI_DEFAULT_ACC;
-		dma_attr.dma_attr_flags = 0;
 	}
 }
 
@@ -3499,9 +3500,16 @@ bge_unattach(bge_t *bgep, uint_t asf_mode)
 		(void *)bgep));
 
 	/*
-	 * Flag that no more activity may be initiated
+	 * Serialize with any recovery already using the interrupt table.
+	 * A queued factotum must see this before it can try to re-enable
+	 * vectors.  Early attach failures can precede lock initialization.
 	 */
-	bgep->progress &= ~PROGRESS_READY;
+	if (bgep->progress & PROGRESS_LOCKS) {
+		mutex_enter(bgep->genlock);
+		bgep->detaching = B_TRUE;
+		bgep->progress &= ~PROGRESS_READY;
+		mutex_exit(bgep->genlock);
+	}
 
 	if (bgep->progress & PROGRESS_UFM) {
 		ddi_ufm_fini(bgep->ufmh);
@@ -3532,6 +3540,18 @@ bge_unattach(bge_t *bgep, uint_t asf_mode)
 	 */
 	if (bgep->progress & PROGRESS_INTR)
 		bge_intr_disable(bgep);
+
+	/*
+	 * Stop the recovery worker before the drain it can schedule.
+	 * Leave their locks, rings and interrupt handles intact until
+	 * both have finished.  No driver lock is held while waiting.
+	 */
+	if (bgep->progress & PROGRESS_FACTOTUM)
+		ddi_remove_softintr(bgep->factotum_id);
+	if (bgep->progress & PROGRESS_RESCHED)
+		ddi_remove_softintr(bgep->drain_id);
+	if (bgep->asf_timeout_id != 0)
+		bge_asf_stop_timer(bgep);
 	if (bgep->progress & PROGRESS_HWINT)
 		bge_rem_intrs(bgep);
 
@@ -3567,23 +3587,19 @@ bge_unattach(bge_t *bgep, uint_t asf_mode)
 		mutex_destroy(bgep->softintrlock);
 		mutex_destroy(bgep->genlock);
 	}
-	if (bgep->progress & PROGRESS_FACTOTUM)
-		ddi_remove_softintr(bgep->factotum_id);
-	if (bgep->progress & PROGRESS_RESCHED)
-		ddi_remove_softintr(bgep->drain_id);
 	if (bgep->progress & PROGRESS_BUFS)
 		bge_free_bufs(bgep);
-	if (bgep->progress & PROGRESS_REGS) {
+	if (bgep->progress & PROGRESS_REGS)
 		ddi_regs_map_free(&bgep->io_handle);
-		if (bgep->ape_enabled)
-			ddi_regs_map_free(&bgep->ape_handle);
-	}
+	if (bgep->progress & PROGRESS_APE)
+		ddi_regs_map_free(&bgep->ape_handle);
 	if (bgep->progress & PROGRESS_CFG)
 		pci_config_teardown(&bgep->cfg_handle);
 
 	bge_fm_fini(bgep);
 
 	ddi_remove_minor_node(bgep->devinfo, NULL);
+	ddi_set_driver_private(bgep->devinfo, NULL);
 	kmem_free(bgep->pstats, sizeof (bge_statistics_reg_t));
 	kmem_free(bgep, sizeof (*bgep));
 }
@@ -3982,6 +3998,7 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 {
 	bge_t *bgep;				/* Our private data	*/
 	mac_register_t *macp;
+	ddi_device_acc_attr_t bge_reg_accattr = bge_reg_template;
 	chip_id_t *cidp;
 	caddr_t regs;
 	int instance;
@@ -4044,6 +4061,8 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 	BGE_DEBUG(("bgep->fm_capabilities = %d", bgep->fm_capabilities));
 	bge_fm_init(bgep);
 
+	if (bgep->fm_capabilities == 0)
+		bge_reg_accattr.devacc_attr_access = DDI_DEFAULT_ACC;
 	/*
 	 * Look up the IOMMU's page size for DVMA mappings (must be
 	 * a power of 2) and convert to a mask.  This can be used to
@@ -4067,6 +4086,11 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 	 * and allow interrupts only when everything else is set up.
 	 */
 	err = pci_config_setup(devinfo, &bgep->cfg_handle);
+	if (err != DDI_SUCCESS) {
+		bge_problem(bgep, "pci_config_setup() failed");
+		goto attach_fail;
+	}
+	bgep->progress |= PROGRESS_CFG;
 
 	bgep->ape_enabled = B_FALSE;
 	bgep->ape_regs = NULL;
@@ -4079,10 +4103,10 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 		err = ddi_regs_map_setup(devinfo, BGE_PCI_APEREGS_RNUMBER,
 		    &regs, 0, 0, &bge_reg_accattr, &bgep->ape_handle);
 		if (err != DDI_SUCCESS) {
-			ddi_regs_map_free(&bgep->io_handle);
 			bge_problem(bgep, "ddi_regs_map_setup() failed");
 			goto attach_fail;
 		}
+		bgep->progress |= PROGRESS_APE;
 		bgep->ape_regs    = regs;
 		bgep->ape_enabled = B_TRUE;
 
@@ -4141,11 +4165,6 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 		bgep->asf_wordswapped = B_FALSE;
 	}
 	bge_asf_get_config(bgep);
-	if (err != DDI_SUCCESS) {
-		bge_problem(bgep, "pci_config_setup() failed");
-		goto attach_fail;
-	}
-	bgep->progress |= PROGRESS_CFG;
 	bge_chip_cfg_init(bgep, cidp, B_FALSE);
 	if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK) {
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_LOST);

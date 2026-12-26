@@ -1001,6 +1001,7 @@ typedef struct bge {
 	boolean_t		bge_dma_error;
 	boolean_t		tx_resched_needed;
 	uint64_t		tx_resched;
+	boolean_t		detaching;	/* genlock, no new recovery */
 	uint32_t		factotum_flag;	/* softint pending	*/
 	uintptr_t		pagemask;
 	boolean_t		rdma_length_bug;
@@ -1085,6 +1086,7 @@ typedef struct bge {
 #define	PROGRESS_CFG		0x0001	/* config space mapped		*/
 #define	PROGRESS_REGS		0x0002	/* registers mapped		*/
 #define	PROGRESS_BUFS		0x0004	/* ring buffers allocated	*/
+#define	PROGRESS_APE		0x0008	/* APE registers mapped		*/
 #define	PROGRESS_RESCHED	0x0010	/* resched softint registered	*/
 #define	PROGRESS_FACTOTUM	0x0020	/* factotum softint registered	*/
 #define	PROGRESS_HWINT		0x0040	/* h/w interrupt registered	*/

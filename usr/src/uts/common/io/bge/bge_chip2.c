@@ -5911,6 +5911,10 @@ bge_chip_factotum(caddr_t arg)
 	error = B_FALSE;
 
 	mutex_enter(bgep->genlock);
+	if (bgep->detaching) {
+		mutex_exit(bgep->genlock);
+		return (result);
+	}
 	switch (bgep->bge_chip_state) {
 	default:
 		break;
