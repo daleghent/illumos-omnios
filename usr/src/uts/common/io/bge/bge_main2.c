@@ -2134,7 +2134,7 @@ bge_set_loop_mode(bge_t *bgep, uint32_t mode)
 	/*
 	 * If the mode isn't being changed, there's nothing to do ...
 	 */
-	if (mode == bgep->param_loop_mode)
+	if (mode == bgep->param_loop_mode && !bgep->lb_recheck)
 		return (IOC_ACK);
 
 	/*
@@ -2233,6 +2233,10 @@ bge_m_ioctl(void *arg, queue_t *wq, mblk_t *mp)
 	boolean_t need_privilege;
 	int err;
 	int cmd;
+	boolean_t loop_change = B_FALSE;
+	uint32_t old_mode;
+	uint64_t old_speed;
+	link_duplex_t old_duplex;
 
 	/*
 	 * Validate the command before bothering with the mutex ...
@@ -2302,6 +2306,9 @@ bge_m_ioctl(void *arg, queue_t *wq, mblk_t *mp)
 		return;
 	}
 
+	old_mode = bgep->param_loop_mode;
+	old_speed = bgep->param_link_speed;
+	old_duplex = bgep->param_link_duplex;
 	switch (cmd) {
 	default:
 		_NOTE(NOTREACHED)
@@ -2328,6 +2335,8 @@ bge_m_ioctl(void *arg, queue_t *wq, mblk_t *mp)
 	case LB_GET_MODE:
 	case LB_SET_MODE:
 		status = bge_loop_ioctl(bgep, wq, mp, iocp);
+		loop_change = cmd == LB_SET_MODE &&
+		    status == IOC_RESTART_ACK;
 		break;
 
 	}
@@ -2354,6 +2363,70 @@ bge_m_ioctl(void *arg, queue_t *wq, mblk_t *mp)
 	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK) {
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
 		status = IOC_INVAL;
+	}
+	if (loop_change) {
+		if (status == IOC_INVAL) {
+			int restore;
+
+			/*
+			 * The requested mode was provisional under genlock.
+			 * Restore the last mode and retry the hardware setup.
+			 */
+			bgep->param_loop_mode = old_mode;
+			bgep->param_link_speed = old_speed;
+			bgep->param_link_duplex = old_duplex;
+			bgep->lb_recheck = B_TRUE;
+			restore = bge_reprogram(bgep);
+			/* Check and clear both handles after the restore. */
+			if (bge_check_acc_handle(bgep, bgep->cfg_handle) !=
+			    DDI_FM_OK)
+				restore = IOC_INVAL;
+			if (bge_check_acc_handle(bgep, bgep->io_handle) !=
+			    DDI_FM_OK)
+				restore = IOC_INVAL;
+			if (restore == IOC_INVAL) {
+				bgep->bge_chip_state = BGE_CHIP_ERROR;
+				bgep->link_state = LINK_STATE_UNKNOWN;
+				mac_link_update(bgep->mh, bgep->link_state);
+				bge_wake_factotum(bgep);
+			}
+		}
+		if (bgep->bge_chip_state != BGE_CHIP_ERROR &&
+		    bge_phys_check(bgep)) {
+			boolean_t failed = B_FALSE;
+
+			/*
+			 * The first sync preceded the physical sample and
+			 * may have used the speed and duplex of the old loop.
+			 */
+			bge_sync_mac_modes(bgep);
+			if (bge_check_acc_handle(bgep, bgep->cfg_handle) !=
+			    DDI_FM_OK)
+				failed = B_TRUE;
+			if (bge_check_acc_handle(bgep, bgep->io_handle) !=
+			    DDI_FM_OK)
+				failed = B_TRUE;
+			if (failed) {
+				/* Recover the last accepted mode. */
+				bgep->param_loop_mode = old_mode;
+				bgep->param_link_speed = old_speed;
+				bgep->param_link_duplex = old_duplex;
+				bgep->mac_lb_link = B_FALSE;
+				bgep->lb_recheck = B_TRUE;
+				bgep->bge_chip_state = BGE_CHIP_ERROR;
+				bgep->link_state = LINK_STATE_UNKNOWN;
+				status = IOC_INVAL;
+				iocp->ioc_error = EIO;
+				bge_wake_factotum(bgep);
+			} else {
+				bgep->link_state = bgep->param_link_up ?
+				    LINK_STATE_UP : LINK_STATE_DOWN;
+			}
+			mac_link_update(bgep->mh, bgep->link_state);
+		} else if (bgep->bge_chip_state != BGE_CHIP_ERROR &&
+		    bgep->phy_retry && bgep->link_state == LINK_STATE_UNKNOWN) {
+			mac_link_update(bgep->mh, LINK_STATE_UNKNOWN);
+		}
 	}
 	mutex_exit(bgep->genlock);
 
@@ -5126,23 +5199,11 @@ bge_reprogram(bge_t *bgep)
 
 	if (bge_phys_update(bgep) != DDI_SUCCESS) {
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
-		status = IOC_INVAL;
+		return (IOC_INVAL);
 	}
 	if (bge_chip_sync(bgep, B_TRUE) == DDI_FAILURE) {
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
 		status = IOC_INVAL;
-	}
-
-	/*
-	 * After a loopback mode change, settle the link state now: on a
-	 * port with no cable no link change interrupt will come to do it,
-	 * and the speed forced for the old mode would stay.
-	 */
-	if (bgep->lb_recheck) {
-		(void) bge_phys_check(bgep);
-		bgep->link_state = bgep->param_link_up ? LINK_STATE_UP :
-		    LINK_STATE_DOWN;
-		mac_link_update(bgep->mh, bgep->link_state);
 	}
 
 	if (bgep->intr_type == DDI_INTR_TYPE_MSI)

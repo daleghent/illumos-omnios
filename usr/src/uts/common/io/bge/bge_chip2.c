@@ -6157,7 +6157,8 @@ bge_chip_factotum(caddr_t arg)
 
 			BGE_REPORT((bgep, "automatic recovery activated"));
 
-			if (bge_restart(bgep, B_FALSE) != DDI_SUCCESS) {
+			if (bge_restart(bgep, bgep->lb_recheck) !=
+			    DDI_SUCCESS) {
 				bgep->bge_chip_state = BGE_CHIP_ERROR;
 				error = B_TRUE;
 			}

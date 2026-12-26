@@ -2038,10 +2038,25 @@ bge_phys_check(bge_t *bgep)
 	 * before, yet the speed and duplex were forced for the old mode, so
 	 * ask the PHY again rather than keep them.
 	 */
-	if (bgep->mac_lb_link || bgep->lb_recheck) {
+	if (bgep->mac_lb_link || bgep->lb_recheck || bgep->phy_retry) {
+		boolean_t was_mac = bgep->mac_lb_link;
+
 		bgep->mac_lb_link = B_FALSE;
 		bgep->lb_recheck = B_FALSE;
-		return ((*bgep->physops->phys_check)(bgep, B_TRUE));
+		if ((*bgep->physops->phys_check)(bgep, B_TRUE)) {
+			bgep->phy_retry = B_FALSE;
+			return (B_TRUE);
+		}
+		if (was_mac) {
+			/* A synthetic link cannot describe the physical port. */
+			bgep->param_link_up = B_FALSE;
+			bgep->param_link_speed = 0;
+			bgep->param_link_duplex = LINK_DUPLEX_UNKNOWN;
+			bgep->param_link_autoneg = B_FALSE;
+			bgep->link_state = LINK_STATE_UNKNOWN;
+			bgep->phy_retry = B_TRUE;
+		}
+		return (B_FALSE);
 	}
 
 	/*
