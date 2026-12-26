@@ -21,6 +21,7 @@
 
 #
 # Copyright (c) 2010, Oracle and/or its affiliates. All rights reserved.
+# Copyright 2026 RackTop Systems, Inc.
 #
 
 #
@@ -57,6 +58,7 @@ driver name=bge perms="* 0666 root sys" clone_perms="bge 0666 root sys" \
     alias=pci14e4,1647 \
     alias=pci14e4,1648 \
     alias=pci14e4,1649 \
+    alias=pci14e4,164d \
     alias=pci14e4,1653 \
     alias=pci14e4,1654 \
     alias=pci14e4,1659 \
@@ -119,7 +121,9 @@ driver name=bge perms="* 0666 root sys" clone_perms="bge 0666 root sys" \
     alias=pciex14e4,16b6 \
     alias=pciex14e4,16b7 \
     alias=pciex14e4,16f3 \
+    alias=pciex14e4,16f7 \
     alias=pciex14e4,16fd \
+    alias=pciex14e4,1712 \
     alias=pciex14e4,1713
 legacy pkg=SUNWbge \
     desc="Broadcom 57xx Gigabit Ethernet Network Adapter Driver" \

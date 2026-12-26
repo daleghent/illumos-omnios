@@ -2676,6 +2676,7 @@ bge_chip_id_init(bge_t *bgep)
 		break;
 
 	case DEVICE_ID_5753:
+	case DEVICE_ID_5753M:
 		cidp->chip_label = 5753;
 		cidp->pci_type = BGE_PCI_E;
 		cidp->mbuf_lo_water_rdma = RDMA_MBUF_LOWAT_5705;
