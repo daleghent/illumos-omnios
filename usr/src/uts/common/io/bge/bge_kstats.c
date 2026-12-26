@@ -284,23 +284,30 @@ bge_statistics_update(kstat_t *ksp, int flag)
 		return (EACCES);
 
 	bgep = ksp->ks_private;
-	if (bgep->chipid.statistic_type == BGE_STAT_BLK)
-		bstp = DMA_VPTR(bgep->statistics);
-
 	knp = ksp->ks_data;
 
 	/*
 	 * Transfer the statistics values from the copy that the
 	 * chip updates via DMA to the named-kstat structure.
-	 *
-	 * As above, we don't bother to sync or stop updates to the
-	 * statistics, 'cos it doesn't really matter if they're a few
-	 * microseconds out of date or less than 100% consistent ...
+	 * The device can continue updating counters during the copy.
 	 */
-	if (bgep->chipid.statistic_type == BGE_STAT_BLK)
+	if (bgep->chipid.statistic_type == BGE_STAT_BLK) {
+		/*
+		 * The statistics block is DMA memory that the chip fault
+		 * recovery frees, with genlock held and without removing
+		 * the kstats.
+		 */
+		mutex_enter(bgep->genlock);
+		if (!(bgep->progress & PROGRESS_BUFS)) {
+			mutex_exit(bgep->genlock);
+			return (EIO);
+		}
+		DMA_SYNC(bgep->statistics, DDI_DMA_SYNC_FORKERNEL);
+		bstp = DMA_VPTR(bgep->statistics);
 		for (ksip = bge_statistics; ksip->name != NULL; ++knp, ++ksip)
 			knp->value.ui64 = bstp->a[ksip->index];
-	else {
+		mutex_exit(bgep->genlock);
+	} else {
 		pstats = bgep->pstats;
 		mutex_enter(bgep->genlock);
 		bge_stats_reg_update(bgep);
@@ -499,8 +506,20 @@ bge_driverinfo_update(kstat_t *ksp, int flag)
 		return (EACCES);
 
 	bgep = ksp->ks_private;
-	if (bgep->bge_chip_state == BGE_CHIP_FAULT)
+
+	/*
+	 * The rings and the DMA memory behind them are freed by the chip
+	 * fault recovery with genlock held, so look at them under it too.
+	 * That recovery leaves the kstats in place: deleting one waits for
+	 * a reader to finish, and a reader waits here for genlock.
+	 */
+	mutex_enter(bgep->genlock);
+	if (bgep->bge_chip_state == BGE_CHIP_FAULT ||
+	    !(bgep->progress & PROGRESS_BUFS) ||
+	    !(bgep->progress & PROGRESS_INTR)) {
+		mutex_exit(bgep->genlock);
 		return (EIO);
+	}
 
 	knp = ksp->ks_data;
 
@@ -531,11 +550,10 @@ bge_driverinfo_update(kstat_t *ksp, int flag)
 	(knp++)->value.ui64 = bgep->missed_updates;
 
 	/*
-	 * Hold the mutex while accessing the chip registers
+	 * Still holding the mutex while accessing the chip registers
 	 * just in case the factotum is trying to reset it!
 	 */
 	handle = bgep->cfg_handle;
-	mutex_enter(bgep->genlock);
 	(knp++)->value.ui64 = pci_config_get32(handle, PCI_CONF_BGE_MHCR);
 	(knp++)->value.ui64 = pci_config_get32(handle, PCI_CONF_BGE_PDRWCR);
 	(knp++)->value.ui64 = pci_config_get32(handle, PCI_CONF_BGE_PCISTATE);
@@ -554,11 +572,11 @@ bge_driverinfo_update(kstat_t *ksp, int flag)
 	}
 
 	(knp++)->value.ui64 = bgep->missed_intrs;
-	mutex_exit(bgep->genlock);
 
 	(knp++)->value.ui64 = bgep->send[0].tx_lso;
 	(knp++)->value.ui64 = bgep->send[0].tx_lso_drop;
 	(knp++)->value.ui64 = bgep->send[0].tx_cksum_drop;
+	mutex_exit(bgep->genlock);
 
 	return (0);
 }
@@ -721,6 +739,28 @@ bge_setup_named_kstat(bge_t *bgep, int instance, char *name,
 	return (ksp);
 }
 
+/*
+ * The kstat outlives any one DMA allocation.  Publish a copy in kstat
+ * storage while genlock prevents replacement of the source block.
+ */
+static int
+bge_raw_update(kstat_t *ksp, int flag)
+{
+	bge_t *bgep = ksp->ks_private;
+
+	if (flag != KSTAT_READ)
+		return (EACCES);
+	mutex_enter(bgep->genlock);
+	if (!(bgep->progress & PROGRESS_BUFS)) {
+		mutex_exit(bgep->genlock);
+		return (EIO);
+	}
+	DMA_SYNC(bgep->statistics, DDI_DMA_SYNC_FORKERNEL);
+	bcopy(DMA_VPTR(bgep->statistics), ksp->ks_data,
+	    sizeof (bge_statistics_t));
+	mutex_exit(bgep->genlock);
+	return (0);
+}
 void
 bge_init_kstats(bge_t *bgep, int instance)
 {
@@ -729,13 +769,13 @@ bge_init_kstats(bge_t *bgep, int instance)
 	BGE_TRACE(("bge_init_kstats($%p, %d)", (void *)bgep, instance));
 
 	if (bgep->chipid.statistic_type == BGE_STAT_BLK) {
-		DMA_ZERO(bgep->statistics);
 		bgep->bge_kstats[BGE_KSTAT_RAW] = ksp =
 		    kstat_create(BGE_DRIVER_NAME, instance,
 		    "raw_statistics", "net", KSTAT_TYPE_RAW,
-		    sizeof (bge_statistics_t), KSTAT_FLAG_VIRTUAL);
+		    sizeof (bge_statistics_t), 0);
 		if (ksp != NULL) {
-			ksp->ks_data = DMA_VPTR(bgep->statistics);
+			ksp->ks_private = bgep;
+			ksp->ks_update = bge_raw_update;
 			kstat_install(ksp);
 		}
 
@@ -779,24 +819,25 @@ bge_fini_kstats(bge_t *bgep)
 			kstat_delete(bgep->bge_kstats[i]);
 }
 
-int
-bge_m_stat(void *arg, uint_t stat, uint64_t *val)
+static int
+bge_m_stat_locked(bge_t *bgep, uint_t stat, uint64_t *val)
 {
-	bge_t *bgep = arg;
 	bge_statistics_t *bstp;
 	bge_statistics_reg_t *pstats;
 
+	ASSERT(mutex_owned(bgep->genlock));
 	if (bgep->bge_chip_state != BGE_CHIP_RUNNING) {
 		return (EINVAL);
 	}
 
-	if (bgep->chipid.statistic_type == BGE_STAT_BLK)
+	if (bgep->chipid.statistic_type == BGE_STAT_BLK) {
+		if (!(bgep->progress & PROGRESS_BUFS))
+			return (EIO);
+		DMA_SYNC(bgep->statistics, DDI_DMA_SYNC_FORKERNEL);
 		bstp = DMA_VPTR(bgep->statistics);
-	else {
+	} else {
 		pstats = bgep->pstats;
-		mutex_enter(bgep->genlock);
 		bge_stats_reg_update(bgep);
-		mutex_exit(bgep->genlock);
 	}
 
 	switch (stat) {
@@ -997,7 +1038,6 @@ bge_m_stat(void *arg, uint_t stat, uint64_t *val)
 		break;
 
 	case ETHER_STAT_XCVR_ID:
-		mutex_enter(bgep->genlock);
 		*val = bge_mii_get16(bgep, MII_PHYIDH);
 		*val <<= 16;
 		*val |= bge_mii_get16(bgep, MII_PHYIDL);
@@ -1005,7 +1045,6 @@ bge_m_stat(void *arg, uint_t stat, uint64_t *val)
 			ddi_fm_service_impact(bgep->devinfo,
 			    DDI_SERVICE_UNAFFECTED);
 		}
-		mutex_exit(bgep->genlock);
 		break;
 
 	case ETHER_STAT_XCVR_INUSE:
@@ -1104,7 +1143,6 @@ bge_m_stat(void *arg, uint_t stat, uint64_t *val)
 		if (bgep->chipid.flags & CHIP_FLAG_SERDES)
 			*val = 0;
 		else {
-			mutex_enter(bgep->genlock);
 			*val = bge_mii_get16(bgep, MII_AN_ADVERT) &
 			    MII_AN_ADVERT_REMFAULT ? 1 : 0;
 			if (bge_check_acc_handle(bgep, bgep->io_handle) !=
@@ -1112,7 +1150,6 @@ bge_m_stat(void *arg, uint_t stat, uint64_t *val)
 				ddi_fm_service_impact(bgep->devinfo,
 				    DDI_SERVICE_UNAFFECTED);
 			}
-			mutex_exit(bgep->genlock);
 		}
 		break;
 #endif
@@ -1158,7 +1195,6 @@ bge_m_stat(void *arg, uint_t stat, uint64_t *val)
 		if (bgep->chipid.flags & CHIP_FLAG_SERDES)
 			*val = 0;
 		else {
-			mutex_enter(bgep->genlock);
 			*val = bge_mii_get16(bgep, MII_AN_LPABLE) &
 			    MII_AN_ADVERT_REMFAULT ? 1 : 0;
 			if (bge_check_acc_handle(bgep, bgep->io_handle) !=
@@ -1166,7 +1202,6 @@ bge_m_stat(void *arg, uint_t stat, uint64_t *val)
 				ddi_fm_service_impact(bgep->devinfo,
 				    DDI_SERVICE_UNAFFECTED);
 			}
-			mutex_exit(bgep->genlock);
 		}
 		break;
 #endif
@@ -1197,6 +1232,17 @@ bge_m_stat(void *arg, uint_t stat, uint64_t *val)
 	return (0);
 }
 
+int
+bge_m_stat(void *arg, uint_t stat, uint64_t *val)
+{
+	bge_t *bgep = arg;
+	int error;
+
+	mutex_enter(bgep->genlock);
+	error = bge_m_stat_locked(bgep, stat, val);
+	mutex_exit(bgep->genlock);
+	return (error);
+}
 /*
  * Retrieve a value for one of the statistics for a particular rx ring
  */

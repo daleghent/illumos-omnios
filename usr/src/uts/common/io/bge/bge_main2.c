@@ -3200,6 +3200,10 @@ bge_alloc_bufs(bge_t *bgep)
 		    0, sizeof (bge_sbd_t));
 
 	bge_slice_chunk(&bgep->statistics, &area, 1, sizeof (bge_statistics_t));
+	if (bgep->chipid.statistic_type == BGE_STAT_BLK) {
+		DMA_ZERO(bgep->statistics);
+		DMA_SYNC(bgep->statistics, DDI_DMA_SYNC_FORDEV);
+	}
 	BGE_DEBUG(("TXD STATISTICS: va=%p alen=%d off=%d pa=%llx psz=%d (nslots=%d slotlen=%d)",
 	           bgep->statistics.mem_va,
 	           bgep->statistics.alength,

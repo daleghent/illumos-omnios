@@ -3907,10 +3907,6 @@ bge_chip_stop(bge_t *bgep, boolean_t fault)
 				 * due to a memory error in a buffer - got to
 				 * do a fair bit of tidying first
 				 */
-				if (bgep->progress & PROGRESS_KSTATS) {
-					bge_fini_kstats(bgep);
-					bgep->progress &= ~PROGRESS_KSTATS;
-				}
 				if (bgep->progress & PROGRESS_INTR) {
 					bge_intr_disable(bgep);
 					rw_enter(bgep->errlock, RW_WRITER);
@@ -5972,11 +5968,6 @@ bge_chip_factotum(caddr_t arg)
 					return (result);
 				}
 				bgep->progress |= PROGRESS_INTR;
-			}
-			if (!(bgep->progress & PROGRESS_KSTATS)) {
-				bge_init_kstats(bgep,
-				    ddi_get_instance(bgep->devinfo));
-				bgep->progress |= PROGRESS_KSTATS;
 			}
 
 			BGE_REPORT((bgep, "automatic recovery activated"));
