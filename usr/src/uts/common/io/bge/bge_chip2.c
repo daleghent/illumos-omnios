@@ -1996,6 +1996,7 @@ static enum bge_nvmem_type
 bge_nvmem_id(bge_t *bgep)
 {
 	enum bge_nvmem_type nvtype;
+	enum bge_nvmem_media media = BGE_NVMEDIA_UNKNOWN;
 	uint32_t config1;
 
 	BGE_TRACE(("bge_nvmem_id($%p)",
@@ -2019,6 +2020,7 @@ bge_nvmem_id(bge_t *bgep)
 		 * These devices support *only* SEEPROMs
 		 */
 		nvtype = BGE_NVTYPE_SEEPROM;
+		media = BGE_NVMEDIA_SEEPROM;
 		break;
 
 	case DEVICE_ID_5725:
@@ -2099,12 +2101,26 @@ bge_nvmem_id(bge_t *bgep)
 				nvtype = BGE_NVTYPE_UNBUFFERED_FLASH;
 		else
 			nvtype = BGE_NVTYPE_LEGACY_SEEPROM;
+
+		/*
+		 * What the NVRAM is made of follows the flash mode strap,
+		 * except on the 5717 family, where the strap does not
+		 * say (a BCM5719 has it clear with a flash fitted) and
+		 * the medium is not known.
+		 */
+		if (config1 & NVM_CFG1_FLASH_MODE)
+			media = BGE_NVMEDIA_FLASH;
+		else if (!DEVICE_5717_SERIES_CHIPSETS(bgep))
+			media = BGE_NVMEDIA_SEEPROM;
 		break;
 	case DEVICE_ID_5906:
 	case DEVICE_ID_5906M:
 		nvtype = BGE_NVTYPE_BUFFERED_FLASH;
+		media = BGE_NVMEDIA_FLASH;
 		break;
 	}
+
+	bgep->chipid.nvmedia = media;
 
 	return (nvtype);
 }

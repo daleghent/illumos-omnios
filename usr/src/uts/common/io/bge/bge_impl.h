@@ -72,6 +72,7 @@ extern "C" {
 #include <sys/sunddi.h>
 
 #include <sys/ddifm.h>
+#include <sys/ddi_ufm.h>
 #include <sys/fm/protocol.h>
 #include <sys/fm/util.h>
 #include <sys/fm/io/ddi.h>
@@ -643,6 +644,17 @@ typedef struct {
  * been wired up incorrectly.  In either case, access to the NVmem (if any)
  * is not supported.
  */
+/*
+ * The physical medium of the NVRAM.  This is not the same thing as the
+ * type below, which says how it is accessed: the 5717 family is read
+ * through the flash command interface whatever the medium is.
+ */
+enum bge_nvmem_media {
+	BGE_NVMEDIA_UNKNOWN,
+	BGE_NVMEDIA_SEEPROM,
+	BGE_NVMEDIA_FLASH
+};
+
 enum bge_nvmem_type {
 	BGE_NVTYPE_NONE = -1,			/* (or indeterminable)	*/
 	BGE_NVTYPE_UNKNOWN,			/* not yet checked	*/
@@ -684,7 +696,8 @@ typedef struct {
 	uint32_t		bge_dma_rwctrl;
 	uint32_t		bge_mlcr_default;
 	uint32_t		recv_slots;	/* receive ring size    */
-	enum bge_nvmem_type	nvtype;		/* SEEPROM or Flash	*/
+	enum bge_nvmem_type	nvtype;		/* how it is accessed	*/
+	enum bge_nvmem_media	nvmedia;	/* what it is made of	*/
 
 	uint16_t		jumbo_slots;
 	uint16_t		ethmax_size;
@@ -792,7 +805,10 @@ typedef struct bge {
 	 */
 	char			version[BGE_STR_SIZE];
 #define BGE_FW_VER_SIZE 32
-	char			fw_version[BGE_FW_VER_SIZE];
+	char			fw_version[BGE_FW_VER_SIZE];	/* boot code */
+	char			mgmt_version[BGE_FW_VER_SIZE];	/* ASF/APE */
+	const char		*mgmt_type;	/* kind of mgmt_version */
+	ddi_ufm_handle_t	*ufmh;		/* UFM, on function 0 only */
 	dev_info_t		*devinfo;	/* device instance	*/
 	uint32_t		pci_bus;	/* from "regs" prop */
 	uint32_t		pci_dev;	/* from "regs" prop */
@@ -1074,6 +1090,7 @@ typedef struct bge {
 #define	PROGRESS_LOCKS		0x0200	/* mutexen initialised		*/
 #define	PROGRESS_NDD		0x1000	/* NDD parameters set up	*/
 #define	PROGRESS_KSTATS		0x2000	/* kstats created		*/
+#define	PROGRESS_UFM		0x4000	/* UFM registered		*/
 #define	PROGRESS_READY		0x8000	/* ready for work		*/
 
 

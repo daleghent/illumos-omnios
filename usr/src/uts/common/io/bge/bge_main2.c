@@ -3446,6 +3446,12 @@ bge_unattach(bge_t *bgep, uint_t asf_mode)
 	 */
 	bgep->progress &= ~PROGRESS_READY;
 
+	if (bgep->progress & PROGRESS_UFM) {
+		ddi_ufm_fini(bgep->ufmh);
+		bgep->ufmh = NULL;
+		bgep->progress &= ~PROGRESS_UFM;
+	}
+
 	/*
 	 * Quiesce the PHY and MAC (leave it reset but still powered).
 	 * Clean up and free all BGE data structures
@@ -3642,39 +3648,37 @@ bge_read_mgmtfw_ver(bge_t *bgep)
 
 	offset += val - start;
 
-	vlen = strlen(bgep->fw_version);
-
-	bgep->fw_version[vlen++] = ',';
-	bgep->fw_version[vlen++] = ' ';
-
+	/* The version is a string of up to 16 bytes */
+	vlen = 0;
 	for (i = 0; i < 4; i++) {
 		uint32_t v;
 
-		if (bge_nvmem_read32(bgep, offset, &v))
+		if (bge_nvmem_read32(bgep, offset, &v)) {
+			bgep->mgmt_version[0] = '\0';
 			return;
-
-		v = BE_32(v);
-
-		offset += sizeof(v);
-
-		if (vlen > BGE_FW_VER_SIZE - sizeof(v)) {
-			memcpy(&bgep->fw_version[vlen], &v, BGE_FW_VER_SIZE - vlen);
-			break;
 		}
 
-		memcpy(&bgep->fw_version[vlen], &v, sizeof(v));
-		vlen += sizeof(v);
+		v = BE_32(v);
+		offset += sizeof (v);
+		memcpy(&bgep->mgmt_version[vlen], &v, sizeof (v));
+		vlen += sizeof (v);
 	}
+	bgep->mgmt_version[vlen] = '\0';
+	bgep->mgmt_type = "ASF";
 }
 
+/*
+ * Read the version of the firmware the APE runs, if it runs any.  Note
+ * that asf_enabled is never set when there is an APE. See
+ * bge_asf_get_config().
+ */
 static void
 bge_read_dash_ver(bge_t *bgep)
 {
-	int vlen;
 	uint32_t apedata;
 	char *fwtype;
 
-	if (!bgep->ape_enabled || !bgep->asf_enabled)
+	if (!bgep->ape_enabled)
 		return;
 
 	apedata = bge_ape_get32(bgep, BGE_APE_SEG_SIG);
@@ -3698,10 +3702,9 @@ bge_read_dash_ver(bge_t *bgep)
 		fwtype = "DASH";
 	}
 
-	vlen = strlen(bgep->fw_version);
-
-	snprintf(&bgep->fw_version[vlen], BGE_FW_VER_SIZE - vlen,
-	    " %s v%d.%d.%d.%d", fwtype,
+	bgep->mgmt_type = fwtype;
+	(void) snprintf(bgep->mgmt_version, sizeof (bgep->mgmt_version),
+	    "v%d.%d.%d.%d",
 	    (apedata & APE_FW_VERSION_MAJMSK) >> APE_FW_VERSION_MAJSFT,
 	    (apedata & APE_FW_VERSION_MINMSK) >> APE_FW_VERSION_MINSFT,
 	    (apedata & APE_FW_VERSION_REVMSK) >> APE_FW_VERSION_REVSFT,
@@ -3738,18 +3741,18 @@ bge_read_bc_ver(bge_t *bgep)
 	dst_off = strlen(bgep->fw_version);
 
 	if (newver) {
-		if (((BGE_FW_VER_SIZE - dst_off) < 16) ||
+		uint32_t version[4];
+		if (((BGE_FW_VER_SIZE - dst_off) < sizeof (version)) ||
 		    bge_nvmem_read32(bgep, offset + 8, &ver_offset))
 			return;
 
 		offset = offset + ver_offset - start;
-		for (i = 0; i < 16; i += 4) {
+		for (i = 0; i < sizeof (version); i += sizeof (val)) {
 			if (bge_nvmem_read32(bgep, offset + i, &val))
 				return;
-			val = BE_32(val);
-			memcpy(bgep->fw_version + dst_off + i, &val,
-			    sizeof(val));
+			version[i / sizeof (val)] = BE_32(val);
 		}
+		memcpy(bgep->fw_version + dst_off, version, sizeof (version));
 	} else {
 		if (bge_nvmem_read32(bgep, NVM_PTREV_BCVER, &ver_offset))
 			return;
@@ -3764,41 +3767,149 @@ bge_read_bc_ver(bge_t *bgep)
 static void
 bge_read_fw_ver(bge_t *bgep)
 {
-	uint32_t val;
 	uint32_t magic;
+	boolean_t nvram_ok = B_FALSE;
 
 	*bgep->fw_version = 0;
-
-	if ((bgep->chipid.nvtype == BGE_NVTYPE_NONE) ||
-	    (bgep->chipid.nvtype == BGE_NVTYPE_UNKNOWN)) {
-		snprintf(bgep->fw_version, sizeof(bgep->fw_version), "sb");
-		return;
-	}
+	*bgep->mgmt_version = 0;
+	bgep->mgmt_type = NULL;
 
 	mutex_enter(bgep->genlock);
 
-	bge_nvmem_read32(bgep, 0, &magic);
-
-	if (magic == EEPROM_MAGIC) {
-		bge_read_bc_ver(bgep);
-	} else {
+	/*
+	 * The boot code version is in the NVRAM.  The version of the APE
+	 * firmware is not: it comes from the APE's own memory, so find it
+	 * whether or not the NVRAM can be read.
+	 */
+	if ((bgep->chipid.nvtype == BGE_NVTYPE_NONE) ||
+	    (bgep->chipid.nvtype == BGE_NVTYPE_UNKNOWN)) {
+		snprintf(bgep->fw_version, sizeof (bgep->fw_version), "sb");
+	} else if (bge_nvmem_read32(bgep, 0, &magic) == 0 &&
+	    magic == EEPROM_MAGIC) {
 		/* ignore other configs for now */
-		mutex_exit(bgep->genlock);
-		return;
+		nvram_ok = B_TRUE;
+		bge_read_bc_ver(bgep);
 	}
 
 	if (bgep->ape_enabled) {
-		if (bgep->asf_enabled) {
-			bge_read_dash_ver(bgep);
-		}
-	} else if (bgep->asf_enabled) {
+		bge_read_dash_ver(bgep);
+	} else if (bgep->asf_enabled && nvram_ok) {
 		bge_read_mgmtfw_ver(bgep);
 	}
 
 	mutex_exit(bgep->genlock);
 
 	bgep->fw_version[BGE_FW_VER_SIZE - 1] = 0; /* safety */
+	bgep->mgmt_version[BGE_FW_VER_SIZE - 1] = 0;
+	if (bgep->mgmt_version[0] == '\0')
+		bgep->mgmt_type = NULL;
 }
+
+/*
+ * UFM (upgradeable firmware module) support, for reporting the firmware
+ * the chip runs from its NVRAM.  Image 0 is the boot code; image 1, if
+ * present, is the management firmware (ASF, or what the APE runs).
+ * Reporting-only as bge cannot read the images back or write them.
+ */
+static int
+bge_ufm_nimages(ddi_ufm_handle_t *ufmh, void *arg, uint_t *nimgs)
+{
+	bge_t *bgep = arg;
+
+	*nimgs = (bgep->mgmt_type != NULL) ? 2 : 1;
+	return (0);
+}
+
+static int
+bge_ufm_fill_image(ddi_ufm_handle_t *ufmh, void *arg, uint_t imgno,
+    ddi_ufm_image_t *imgp)
+{
+	bge_t *bgep = arg;
+	const char *nvtype;
+	char desc[48];
+	nvlist_t *nvl;
+
+	switch (imgno) {
+	case 0:
+		/*
+		 * Report what the NVRAM is made of, not how bge reaches it.
+		 */
+		if (bgep->chipid.nvtype == BGE_NVTYPE_NONE ||
+		    bgep->chipid.nvtype == BGE_NVTYPE_UNKNOWN) {
+			nvtype = "None";
+		} else {
+			switch (bgep->chipid.nvmedia) {
+			case BGE_NVMEDIA_SEEPROM:
+				nvtype = "SEEPROM";
+				break;
+			case BGE_NVMEDIA_FLASH:
+				nvtype = "Flash";
+				break;
+			default:
+				nvtype = "Unknown";
+				break;
+			}
+		}
+		ddi_ufm_image_set_desc(imgp, "Boot code");
+		ddi_ufm_image_set_nslots(imgp, 1);
+		nvl = fnvlist_alloc();
+		fnvlist_add_string(nvl, "nvram-type", nvtype);
+		/* The DDI takes ownership of the nvlist */
+		ddi_ufm_image_set_misc(imgp, nvl);
+		return (0);
+
+	case 1:
+		if (bgep->mgmt_type == NULL)
+			return (EINVAL);
+		/* fwflash shows only the description, so name the kind */
+		(void) snprintf(desc, sizeof (desc),
+		    "Management firmware (%s)", bgep->mgmt_type);
+		ddi_ufm_image_set_desc(imgp, desc);
+		ddi_ufm_image_set_nslots(imgp, 1);
+		nvl = fnvlist_alloc();
+		fnvlist_add_string(nvl, "firmware-type", bgep->mgmt_type);
+		ddi_ufm_image_set_misc(imgp, nvl);
+		return (0);
+	}
+
+	return (EINVAL);
+}
+
+static int
+bge_ufm_fill_slot(ddi_ufm_handle_t *ufmh, void *arg, uint_t imgno,
+    uint_t slotno, ddi_ufm_slot_t *slotp)
+{
+	bge_t *bgep = arg;
+	const char *ver;
+
+	if (slotno != 0)
+		return (EINVAL);
+
+	if (imgno == 0)
+		ver = bgep->fw_version;
+	else if (imgno == 1 && bgep->mgmt_type != NULL)
+		ver = bgep->mgmt_version;
+	else
+		return (EINVAL);
+
+	ddi_ufm_slot_set_version(slotp, ver[0] != '\0' ? ver : "unknown");
+	ddi_ufm_slot_set_attrs(slotp, DDI_UFM_ATTR_ACTIVE);
+	return (0);
+}
+
+static int
+bge_ufm_getcaps(ddi_ufm_handle_t *ufmh, void *arg, ddi_ufm_cap_t *caps)
+{
+	*caps = DDI_UFM_CAP_REPORT;
+	return (0);
+}
+
+static ddi_ufm_ops_t bge_ufm_ops = {
+	.ddi_ufm_op_nimages = bge_ufm_nimages,
+	.ddi_ufm_op_fill_image = bge_ufm_fill_image,
+	.ddi_ufm_op_fill_slot = bge_ufm_fill_slot,
+	.ddi_ufm_op_getcaps = bge_ufm_getcaps
+};
 
 /*
  * attach(9E) -- Attach a device to the system
@@ -4281,7 +4392,7 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 	bgep->progress |= PROGRESS_NDD;
 
 	/*
-	 * Create & initialise named kstats
+	 * Create and initialize named kstats
 	 */
 	bge_init_kstats(bgep, instance);
 	bgep->progress |= PROGRESS_KSTATS;
@@ -4292,6 +4403,21 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 	bge_find_mac_address(bgep, cidp);
 
 	bge_read_fw_ver(bgep);
+
+	/*
+	 * Report the firmware through UFM, on function 0 only. The NVRAM
+	 * and thus the firmware is shared by all the ports of a device.
+	 * The driver works without it, so failing here is not fatal.
+	 */
+	if (bgep->pci_func == 0) {
+		if (ddi_ufm_init(devinfo, DDI_UFM_CURRENT_VERSION,
+		    &bge_ufm_ops, &bgep->ufmh, bgep) == 0) {
+			bgep->progress |= PROGRESS_UFM;
+			ddi_ufm_update(bgep->ufmh);
+		} else {
+			bge_problem(bgep, "ddi_ufm_init() failed");
+		}
+	}
 
 	bgep->unicst_addr_total = MAC_ADDRESS_REGS_MAX;
 	bgep->unicst_addr_avail = MAC_ADDRESS_REGS_MAX;
