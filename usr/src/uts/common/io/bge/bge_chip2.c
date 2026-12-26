@@ -5474,6 +5474,20 @@ bge_factotum_stall_check(bge_t *bgep)
 }
 
 /*
+ * Tell whether the link state that the CPMU sees differs from the one bge
+ * last saw.  Used where a link-change interrupt can be lost (poll_cpmu_link).
+ */
+static boolean_t
+bge_cpmu_link_changed(bge_t *bgep)
+{
+	boolean_t up;
+
+	up = (bge_reg_get32(bgep, CPMU_STATUS_REG) & CPMU_STATUS_LINK_MASK) !=
+	    CPMU_STATUS_LINK_MASK;
+	return (up != (bgep->param_link_up != 0));
+}
+
+/*
  * The factotum is woken up when there's something to do that we'd rather
  * not do from inside a hardware interrupt handler or high-level cyclic.
  * Its main task is to reset & restart the chip after an error.
@@ -5508,7 +5522,8 @@ bge_chip_factotum(caddr_t arg)
 
 	case BGE_CHIP_RUNNING:
 
-		if (bgep->chipid.device == DEVICE_ID_5700) {
+		if (bgep->chipid.device == DEVICE_ID_5700 ||
+		    (bgep->poll_cpmu_link && bge_cpmu_link_changed(bgep))) {
 			if (bge_phys_check(bgep)) {
 				bgep->link_state = (bgep->param_link_up) ?
 				    LINK_STATE_UP : LINK_STATE_DOWN;
@@ -6650,25 +6665,31 @@ bge_asf_get_config(bge_t *bgep)
 	uint32_t niccfg;
 
 	bgep->asf_enabled = B_FALSE;
-
-	/* No ASF if APE present. */
-	if (bgep->ape_enabled)
-		return;
+	bgep->poll_cpmu_link = B_FALSE;
 
 	nicsig = bge_nic_read32(bgep, BGE_NIC_DATA_SIG_ADDR);
-	if (nicsig == BGE_NIC_DATA_SIG) {
-		niccfg = bge_nic_read32(bgep, BGE_NIC_DATA_NIC_CFG_ADDR);
-		if (niccfg & BGE_NIC_CFG_ENABLE_ASF)
-			/*
-			 * Here, we don't consider BAXTER, because BGE haven't
-			 * supported BAXTER (that is 5752). Also, as I know,
-			 * BAXTER doesn't support ASF feature.
-			 */
-			bgep->asf_enabled = B_TRUE;
-		else
-			bgep->asf_enabled = B_FALSE;
-	} else
-		bgep->asf_enabled = B_FALSE;
+	if (nicsig != BGE_NIC_DATA_SIG)
+		return;
+	niccfg = bge_nic_read32(bgep, BGE_NIC_DATA_NIC_CFG_ADDR);
+	if (!(niccfg & BGE_NIC_CFG_ENABLE_ASF))
+		return;
+
+	/*
+	 * No ASF if APE present.  The APE firmware then runs ASF itself,
+	 * and it can clear the link-changed bit in the MAC status register
+	 * before bge sees it, so have the factotum check the link too.
+	 */
+	if (bgep->ape_enabled) {
+		bgep->poll_cpmu_link = B_TRUE;
+		return;
+	}
+
+	/*
+	 * Here, we don't consider BAXTER, because BGE haven't
+	 * supported BAXTER (that is 5752). Also, as I know,
+	 * BAXTER doesn't support ASF feature.
+	 */
+	bgep->asf_enabled = B_TRUE;
 }
 
 

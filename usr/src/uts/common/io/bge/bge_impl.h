@@ -753,6 +753,7 @@ typedef struct bge {
 	void			*ape_regs;	/* mapped registers	*/
 	boolean_t		ape_enabled;
 	boolean_t		ape_has_ncsi;
+	boolean_t		poll_cpmu_link;	/* APE firmware has ASF on */
 
 	ddi_periodic_t		periodic_id;	/* periodical callback	*/
 	ddi_softintr_t		factotum_id;	/* factotum callback	*/
