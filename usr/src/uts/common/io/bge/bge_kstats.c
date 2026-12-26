@@ -27,6 +27,7 @@
 /*
  * Copyright 2010 Sun Microsystems, Inc.  All rights reserved.
  * Use is subject to license terms.
+ * Copyright 2026 RackTop Systems, Inc.
  */
 
 #include "bge_impl.h"
@@ -187,9 +188,88 @@ static const bge_ksindex_t bge_stat_val[] = {
 	KS_NAME(dot3StatsFrameTooLongs),
 	KS_NAME(etherStatsJabbers),
 	KS_NAME(etherStatsUndersizePkts),
+	KS_NAME(nicNoMoreRxBDs),
 
 	{ KS_STAT_REG_SIZE, NULL }
 };
+
+/*
+ * On chips without a statistics block, the MAC statistics registers are 32
+ * bits wide and clear when read, so add what they hold to the 64-bit
+ * running totals in <pstats>.  The cyclic calls this every second, well
+ * before a register can wrap (the byte counts wrap after about 34 seconds
+ * of gigabit traffic).  Called with genlock held, so that two readers
+ * cannot lose each other's counts.
+ */
+void
+bge_stats_reg_update(bge_t *bgep)
+{
+	bge_statistics_reg_t *pstats = bgep->pstats;
+
+	ASSERT(mutex_owned(bgep->genlock));
+
+	if (bgep->bge_chip_state != BGE_CHIP_RUNNING)
+		return;
+
+	pstats->ifHCOutOctets +=
+	    bge_reg_get32(bgep, STAT_IFHCOUT_OCTETS_REG);
+	pstats->etherStatsCollisions +=
+	    bge_reg_get32(bgep, STAT_ETHER_COLLIS_REG);
+	pstats->outXonSent +=
+	    bge_reg_get32(bgep, STAT_OUTXON_SENT_REG);
+	pstats->outXoffSent +=
+	    bge_reg_get32(bgep, STAT_OUTXOFF_SENT_REG);
+	pstats->dot3StatsInternalMacTransmitErrors +=
+	    bge_reg_get32(bgep, STAT_DOT3_INTMACTX_ERR_REG);
+	pstats->dot3StatsSingleCollisionFrames +=
+	    bge_reg_get32(bgep, STAT_DOT3_SCOLLI_FRAME_REG);
+	pstats->dot3StatsMultipleCollisionFrames +=
+	    bge_reg_get32(bgep, STAT_DOT3_MCOLLI_FRAME_REG);
+	pstats->dot3StatsDeferredTransmissions +=
+	    bge_reg_get32(bgep, STAT_DOT3_DEFERED_TX_REG);
+	pstats->dot3StatsExcessiveCollisions +=
+	    bge_reg_get32(bgep, STAT_DOT3_EXCE_COLLI_REG);
+	pstats->dot3StatsLateCollisions +=
+	    bge_reg_get32(bgep, STAT_DOT3_LATE_COLLI_REG);
+	pstats->ifHCOutUcastPkts +=
+	    bge_reg_get32(bgep, STAT_IFHCOUT_UPKGS_REG);
+	pstats->ifHCOutMulticastPkts +=
+	    bge_reg_get32(bgep, STAT_IFHCOUT_MPKGS_REG);
+	pstats->ifHCOutBroadcastPkts +=
+	    bge_reg_get32(bgep, STAT_IFHCOUT_BPKGS_REG);
+	pstats->ifHCInOctets +=
+	    bge_reg_get32(bgep, STAT_IFHCIN_OCTETS_REG);
+	pstats->etherStatsFragments +=
+	    bge_reg_get32(bgep, STAT_ETHER_FRAGMENT_REG);
+	pstats->ifHCInUcastPkts +=
+	    bge_reg_get32(bgep, STAT_IFHCIN_UPKGS_REG);
+	pstats->ifHCInMulticastPkts +=
+	    bge_reg_get32(bgep, STAT_IFHCIN_MPKGS_REG);
+	pstats->ifHCInBroadcastPkts +=
+	    bge_reg_get32(bgep, STAT_IFHCIN_BPKGS_REG);
+	pstats->dot3StatsFCSErrors +=
+	    bge_reg_get32(bgep, STAT_DOT3_FCS_ERR_REG);
+	pstats->dot3StatsAlignmentErrors +=
+	    bge_reg_get32(bgep, STAT_DOT3_ALIGN_ERR_REG);
+	pstats->xonPauseFramesReceived +=
+	    bge_reg_get32(bgep, STAT_XON_PAUSE_RX_REG);
+	pstats->xoffPauseFramesReceived +=
+	    bge_reg_get32(bgep, STAT_XOFF_PAUSE_RX_REG);
+	pstats->macControlFramesReceived +=
+	    bge_reg_get32(bgep, STAT_MAC_CTRL_RX_REG);
+	pstats->xoffStateEntered +=
+	    bge_reg_get32(bgep, STAT_XOFF_STATE_ENTER_REG);
+	pstats->dot3StatsFrameTooLongs +=
+	    bge_reg_get32(bgep, STAT_DOT3_FRAME_TOOLONG_REG);
+	pstats->etherStatsJabbers +=
+	    bge_reg_get32(bgep, STAT_ETHER_JABBERS_REG);
+	pstats->etherStatsUndersizePkts +=
+	    bge_reg_get32(bgep, STAT_ETHER_UNDERSIZE_REG);
+	pstats->nicNoMoreRxBDs +=
+	    bge_reg_get32(bgep, STAT_NO_MORE_RX_BDS_REG);
+	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
+		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_UNAFFECTED);
+}
 
 static int
 bge_statistics_update(kstat_t *ksp, int flag)
@@ -222,6 +302,9 @@ bge_statistics_update(kstat_t *ksp, int flag)
 			knp->value.ui64 = bstp->a[ksip->index];
 	else {
 		pstats = bgep->pstats;
+		mutex_enter(bgep->genlock);
+		bge_stats_reg_update(bgep);
+		mutex_exit(bgep->genlock);
 		(knp++)->value.ui64 = (uint64_t)(pstats->ifHCOutOctets);
 		(knp++)->value.ui64 = (uint64_t)(pstats->etherStatsCollisions);
 		(knp++)->value.ui64 = (uint64_t)(pstats->outXonSent);
@@ -261,6 +344,7 @@ bge_statistics_update(kstat_t *ksp, int flag)
 		(knp++)->value.ui64 = (uint64_t)(pstats->etherStatsJabbers);
 		(knp++)->value.ui64 =
 		    (uint64_t)(pstats->etherStatsUndersizePkts);
+		(knp++)->value.ui64 = (uint64_t)(pstats->nicNoMoreRxBDs);
 	}
 
 	return (0);
@@ -698,65 +782,8 @@ bge_m_stat(void *arg, uint_t stat, uint64_t *val)
 		bstp = DMA_VPTR(bgep->statistics);
 	else {
 		pstats = bgep->pstats;
-		pstats->ifHCOutOctets +=
-		    bge_reg_get32(bgep, STAT_IFHCOUT_OCTETS_REG);
-		pstats->etherStatsCollisions +=
-		    bge_reg_get32(bgep, STAT_ETHER_COLLIS_REG);
-		pstats->outXonSent +=
-		    bge_reg_get32(bgep, STAT_OUTXON_SENT_REG);
-		pstats->outXoffSent +=
-		    bge_reg_get32(bgep, STAT_OUTXOFF_SENT_REG);
-		pstats->dot3StatsInternalMacTransmitErrors +=
-		    bge_reg_get32(bgep, STAT_DOT3_INTMACTX_ERR_REG);
-		pstats->dot3StatsSingleCollisionFrames +=
-		    bge_reg_get32(bgep, STAT_DOT3_SCOLLI_FRAME_REG);
-		pstats->dot3StatsMultipleCollisionFrames +=
-		    bge_reg_get32(bgep, STAT_DOT3_MCOLLI_FRAME_REG);
-		pstats->dot3StatsDeferredTransmissions +=
-		    bge_reg_get32(bgep, STAT_DOT3_DEFERED_TX_REG);
-		pstats->dot3StatsExcessiveCollisions +=
-		    bge_reg_get32(bgep, STAT_DOT3_EXCE_COLLI_REG);
-		pstats->dot3StatsLateCollisions +=
-		    bge_reg_get32(bgep, STAT_DOT3_LATE_COLLI_REG);
-		pstats->ifHCOutUcastPkts +=
-		    bge_reg_get32(bgep, STAT_IFHCOUT_UPKGS_REG);
-		pstats->ifHCOutMulticastPkts +=
-		    bge_reg_get32(bgep, STAT_IFHCOUT_MPKGS_REG);
-		pstats->ifHCOutBroadcastPkts +=
-		    bge_reg_get32(bgep, STAT_IFHCOUT_BPKGS_REG);
-		pstats->ifHCInOctets +=
-		    bge_reg_get32(bgep, STAT_IFHCIN_OCTETS_REG);
-		pstats->etherStatsFragments +=
-		    bge_reg_get32(bgep, STAT_ETHER_FRAGMENT_REG);
-		pstats->ifHCInUcastPkts +=
-		    bge_reg_get32(bgep, STAT_IFHCIN_UPKGS_REG);
-		pstats->ifHCInMulticastPkts +=
-		    bge_reg_get32(bgep, STAT_IFHCIN_MPKGS_REG);
-		pstats->ifHCInBroadcastPkts +=
-		    bge_reg_get32(bgep, STAT_IFHCIN_BPKGS_REG);
-		pstats->dot3StatsFCSErrors +=
-		    bge_reg_get32(bgep, STAT_DOT3_FCS_ERR_REG);
-		pstats->dot3StatsAlignmentErrors +=
-		    bge_reg_get32(bgep, STAT_DOT3_ALIGN_ERR_REG);
-		pstats->xonPauseFramesReceived +=
-		    bge_reg_get32(bgep, STAT_XON_PAUSE_RX_REG);
-		pstats->xoffPauseFramesReceived +=
-		    bge_reg_get32(bgep, STAT_XOFF_PAUSE_RX_REG);
-		pstats->macControlFramesReceived +=
-		    bge_reg_get32(bgep, STAT_MAC_CTRL_RX_REG);
-		pstats->xoffStateEntered +=
-		    bge_reg_get32(bgep, STAT_XOFF_STATE_ENTER_REG);
-		pstats->dot3StatsFrameTooLongs +=
-		    bge_reg_get32(bgep, STAT_DOT3_FRAME_TOOLONG_REG);
-		pstats->etherStatsJabbers +=
-		    bge_reg_get32(bgep, STAT_ETHER_JABBERS_REG);
-		pstats->etherStatsUndersizePkts +=
-		    bge_reg_get32(bgep, STAT_ETHER_UNDERSIZE_REG);
 		mutex_enter(bgep->genlock);
-		if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK) {
-			ddi_fm_service_impact(bgep->devinfo,
-			    DDI_SERVICE_UNAFFECTED);
-		}
+		bge_stats_reg_update(bgep);
 		mutex_exit(bgep->genlock);
 	}
 
@@ -798,7 +825,7 @@ bge_m_stat(void *arg, uint_t stat, uint64_t *val)
 		if (bgep->chipid.statistic_type == BGE_STAT_BLK)
 			*val = bstp->s.ifInDiscards;
 		else
-			*val = 0;
+			*val = pstats->nicNoMoreRxBDs;
 		break;
 
 	case MAC_STAT_IERRORS:

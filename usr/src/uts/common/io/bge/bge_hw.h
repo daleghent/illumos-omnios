@@ -1140,6 +1140,14 @@ extern "C" {
 #define	STAT_ETHER_JABBERS_REG		0x08b4
 #define	STAT_ETHER_UNDERSIZE_REG		0x08b8
 #define	SIZE_OF_STATISTIC_REG		0x1B
+
+/*
+ * Receive List Placement local statistics.  NO_MORE_RX_BDS counts frames
+ * dropped because no receive BD was free.  The IN_DISCARDS counter next
+ * to it also counts unwanted multicast frames on the 5717, 5719 A0 and
+ * 5720 A0, so it is not used.
+ */
+#define	STAT_NO_MORE_RX_BDS_REG		0x224c
 /*
  * Send Data Initiator Registers
  */
@@ -2240,37 +2248,38 @@ typedef union {
 	} s;
 } bge_statistics_t;
 
-#define	KS_STAT_REG_SIZE	(0x1B)
+#define	KS_STAT_REG_SIZE	(0x1C)
 #define	KS_STAT_REG_BASE	(0x800)
 
 typedef struct {
-	uint32_t	ifHCOutOctets;
-	uint32_t	etherStatsCollisions;
-	uint32_t	outXonSent;
-	uint32_t	outXoffSent;
-	uint32_t	dot3StatsInternalMacTransmitErrors;
-	uint32_t	dot3StatsSingleCollisionFrames;
-	uint32_t	dot3StatsMultipleCollisionFrames;
-	uint32_t	dot3StatsDeferredTransmissions;
-	uint32_t	dot3StatsExcessiveCollisions;
-	uint32_t	dot3StatsLateCollisions;
-	uint32_t	ifHCOutUcastPkts;
-	uint32_t	ifHCOutMulticastPkts;
-	uint32_t	ifHCOutBroadcastPkts;
-	uint32_t	ifHCInOctets;
-	uint32_t	etherStatsFragments;
-	uint32_t	ifHCInUcastPkts;
-	uint32_t	ifHCInMulticastPkts;
-	uint32_t	ifHCInBroadcastPkts;
-	uint32_t	dot3StatsFCSErrors;
-	uint32_t	dot3StatsAlignmentErrors;
-	uint32_t	xonPauseFramesReceived;
-	uint32_t	xoffPauseFramesReceived;
-	uint32_t	macControlFramesReceived;
-	uint32_t	xoffStateEntered;
-	uint32_t	dot3StatsFrameTooLongs;
-	uint32_t	etherStatsJabbers;
-	uint32_t	etherStatsUndersizePkts;
+	uint64_t	ifHCOutOctets;
+	uint64_t	etherStatsCollisions;
+	uint64_t	outXonSent;
+	uint64_t	outXoffSent;
+	uint64_t	dot3StatsInternalMacTransmitErrors;
+	uint64_t	dot3StatsSingleCollisionFrames;
+	uint64_t	dot3StatsMultipleCollisionFrames;
+	uint64_t	dot3StatsDeferredTransmissions;
+	uint64_t	dot3StatsExcessiveCollisions;
+	uint64_t	dot3StatsLateCollisions;
+	uint64_t	ifHCOutUcastPkts;
+	uint64_t	ifHCOutMulticastPkts;
+	uint64_t	ifHCOutBroadcastPkts;
+	uint64_t	ifHCInOctets;
+	uint64_t	etherStatsFragments;
+	uint64_t	ifHCInUcastPkts;
+	uint64_t	ifHCInMulticastPkts;
+	uint64_t	ifHCInBroadcastPkts;
+	uint64_t	dot3StatsFCSErrors;
+	uint64_t	dot3StatsAlignmentErrors;
+	uint64_t	xonPauseFramesReceived;
+	uint64_t	xoffPauseFramesReceived;
+	uint64_t	macControlFramesReceived;
+	uint64_t	xoffStateEntered;
+	uint64_t	dot3StatsFrameTooLongs;
+	uint64_t	etherStatsJabbers;
+	uint64_t	etherStatsUndersizePkts;
+	uint64_t	nicNoMoreRxBDs;
 } bge_statistics_reg_t;
 
 

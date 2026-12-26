@@ -1234,6 +1234,7 @@ void   bge_chip_msi_trig(bge_t *bgep);
 void bge_init_kstats(bge_t *bgep, int instance);
 void bge_fini_kstats(bge_t *bgep);
 int bge_m_stat(void *arg, uint_t stat, uint64_t *val);
+void bge_stats_reg_update(bge_t *bgep);
 int bge_rx_ring_stat(mac_ring_driver_t, uint_t, uint64_t *);
 
 /* bge_log.c */

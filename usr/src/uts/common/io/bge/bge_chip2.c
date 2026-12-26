@@ -5423,6 +5423,12 @@ bge_chip_cyclic(void *arg)
 		}
 	}
 
+	/*
+	 * Fold the statistics registers into the totals before they can wrap.
+	 */
+	if (bgep->chipid.statistic_type == BGE_STAT_REG)
+		bge_stats_reg_update(bgep);
+
 	mutex_exit(bgep->genlock);
 
 	bge_wake_factotum(bgep);
