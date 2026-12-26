@@ -22,6 +22,7 @@
 /*
  * Copyright 2008 Sun Microsystems, Inc.  All rights reserved.
  * Use is subject to license terms.
+ * Copyright 2026 RackTop Systems, Inc.
  */
 
 #include "bge_impl.h"
@@ -99,7 +100,8 @@ bge_nd_param_init(bge_t *bgep)
 		BGE_INIT_PROP("adv_1000hdx_cap", param_adv_1000hdx, 0);
 	} else {
 		BGE_INIT_PROP("adv_1000fdx_cap", param_adv_1000fdx, 1);
-		BGE_INIT_PROP("adv_1000hdx_cap", param_adv_1000hdx, 1);
+		BGE_INIT_PROP("adv_1000hdx_cap", param_adv_1000hdx,
+		    (flags & CHIP_FLAG_NO_1000HDX_ADV) ? 0 : 1);
 	}
 	BGE_INIT_PROP("adv_pause_cap", param_adv_pause, 1);
 	BGE_INIT_PROP("adv_asym_pause_cap", param_adv_asym_pause, 1);

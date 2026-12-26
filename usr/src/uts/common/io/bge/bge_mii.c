@@ -31,6 +31,7 @@
 
 /*
  * Copyright 2023 Oxide Computer Company
+ * Copyright 2026 RackTop Systems, Inc.
  */
 
 #include "bge_impl.h"
@@ -1817,6 +1818,18 @@ bge_phys_init(bge_t *bgep)
 		bgep->chipid.flags |= CHIP_FLAG_SERDES;
 		bgep->physops = &serdes_ops;
 	}
+
+	/*
+	 * The NVRAM of some boards asks that 1000 Mb/s half duplex not be
+	 * advertised by default, as some link partners mishandle it.
+	 */
+	if ((CHIP_ASIC_REV(bgep) == CHIP_ASIC_REV_5717 ||
+	    CHIP_ASIC_REV(bgep) == CHIP_ASIC_REV_5719 ||
+	    CHIP_ASIC_REV(bgep) == CHIP_ASIC_REV_5720) &&
+	    bge_nic_read32(bgep, BGE_NIC_DATA_SIG_ADDR) == BGE_NIC_DATA_SIG &&
+	    (bge_nic_read32(bgep, BGE_NIC_DATA_CFG_5_ADDR) &
+	    BGE_NIC_CFG5_DISABLE_1G_HALF_ADV))
+		bgep->chipid.flags |= CHIP_FLAG_NO_1000HDX_ADV;
 
 	if ((*bgep->physops->phys_restart)(bgep, B_FALSE) != DDI_SUCCESS) {
 		mutex_exit(bgep->genlock);

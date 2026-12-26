@@ -1019,7 +1019,9 @@ bge_m_propinfo(void *barg, const char *pr_name, mac_prop_id_t pr_num,
 
 	case MAC_PROP_EN_1000FDX_CAP:
 	case MAC_PROP_EN_1000HDX_CAP:
-		if (DEVICE_5906_SERIES_CHIPSETS(bgep))
+		if (DEVICE_5906_SERIES_CHIPSETS(bgep) ||
+		    (pr_num == MAC_PROP_EN_1000HDX_CAP &&
+		    (bgep->chipid.flags & CHIP_FLAG_NO_1000HDX_ADV)))
 			mac_prop_info_set_default_uint8(prh, 0);
 		else
 			mac_prop_info_set_default_uint8(prh, 1);

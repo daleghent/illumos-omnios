@@ -4988,6 +4988,28 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	default:
 		break;
 	}
+
+	/*
+	 * The NVRAM of a 5717 or 5725 series board can select shared LED
+	 * mode.  That needs both PHY LED modes and the blink rate override,
+	 * or the LEDs do not blink with traffic.  The second NVRAM config
+	 * word is valid only with a bootcode data version of 1 to 0xff.
+	 */
+	if ((DEVICE_5717_SERIES_CHIPSETS(bgep) ||
+	    DEVICE_5725_SERIES_CHIPSETS(bgep)) &&
+	    bge_nic_read32(bgep, BGE_NIC_DATA_SIG_ADDR) == BGE_NIC_DATA_SIG) {
+		regval = bge_nic_read32(bgep,
+		    BGE_NIC_DATA_FIRMWARE_VERSION) >> 16;
+		if (regval > 0 && regval < 0x100 &&
+		    (bge_nic_read32(bgep, BGE_NIC_DATA_NIC_CFG2_ADDR) &
+		    BGE_NIC_CFG2_LED_MODE_MASK) ==
+		    BGE_NIC_CFG2_LED_MODE_SHARED)
+			ledctl = LED_CONTROL_LED_MODE_SHARED |
+			    LED_CONTROL_LED_MODE_PHY_1 |
+			    LED_CONTROL_LED_MODE_PHY_2 |
+			    LED_CONTROL_OVERRIDE_BLINK |
+			    LED_CONTROL_BLINK_PERIOD_MASK;
+	}
 	bge_reg_put32(bgep, ETHERNET_MAC_LED_CONTROL_REG, ledctl);
 
 	/*
