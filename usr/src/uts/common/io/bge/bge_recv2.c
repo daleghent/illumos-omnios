@@ -220,11 +220,23 @@ bge_receive_packet(bge_t *bgep, bge_rbd_t *hw_rbd_p, recv_ring_t *rrp)
 	if (bcmp(dp, dp+8, 8) == 0)
 		BGE_PKTDUMP((bgep, &hw_rbd, srbdp, "stuttered packet?"));
 
+	/*
+	 * RBD_FLAG_IP_CHECKSUM says only that the chip checked the IPv4
+	 * header, not that the header is good.  When it is bad, leave
+	 * the flag off and let the stack check and drop it.
+	 */
 	pflags = 0;
 	if (hw_rbd.flags & RBD_FLAG_TCP_UDP_CHECKSUM)
 		pflags |= HCK_FULLCKSUM;
-	if (hw_rbd.flags & RBD_FLAG_IP_CHECKSUM)
-		pflags |= HCK_IPV4_HDRCKSUM_OK;
+	if (hw_rbd.flags & RBD_FLAG_IP_CHECKSUM) {
+		if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
+		    DEVICE_5725_SERIES_CHIPSETS(bgep)) {
+			if ((hw_rbd.error_flag & RBD_ERRFLAG_IP_CKSUM_BAD) == 0)
+				pflags |= HCK_IPV4_HDRCKSUM_OK;
+		} else if (hw_rbd.ip_cksum == RBD_IP_CKSUM_GOOD) {
+			pflags |= HCK_IPV4_HDRCKSUM_OK;
+		}
+	}
 	if (pflags != 0)
 		mac_hcksum_set(mp, 0, 0, 0, hw_rbd.tcp_udp_cksum, pflags);
 

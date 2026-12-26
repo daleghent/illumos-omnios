@@ -1979,6 +1979,14 @@ typedef struct {
 
 #define	RBD_FLAG_DEFAULT		0x0000
 
+/*
+ * IPv4 header checksum result of a received frame.  The 5717, 5725 and
+ * related chips report it in <error_flag>, and leave <ip_cksum> zero;
+ * older chips put the header sum in <ip_cksum>, 0xffff when it is good.
+ */
+#define	RBD_ERRFLAG_IP_CKSUM_BAD	0x1000
+#define	RBD_IP_CKSUM_GOOD		0xffff
+
 #define	RBD_ERROR_BAD_CRC		0x00010000
 #define	RBD_ERROR_COLL_DETECT		0x00020000
 #define	RBD_ERROR_LINK_LOST		0x00040000
