@@ -31,6 +31,8 @@
  */
 
 #include "bge_impl.h"
+#include <sys/pci_cap.h>
+#include <sys/pcie.h>
 
 #define	BGE_DBG		BGE_DBG_STATS	/* debug flag for this code	*/
 
@@ -421,6 +423,56 @@ bge_set_char_kstat(kstat_named_t *knp, const char *s)
 	(void) strncpy(knp->value.c, s, sizeof (knp->value.c));
 }
 
+/*
+ * Fill in bus_type, bus_speed and bus_size.  The chip's PCI state register
+ * only describes a PCI or PCI-X bus.  On PCI Express, report the speed and
+ * width of the link from the standard link status register instead.
+ */
+static void
+bge_set_bus_kstats(bge_t *bgep, kstat_named_t *knp)
+{
+	ddi_acc_handle_t handle = bgep->cfg_handle;
+	uint32_t businfo = bgep->chipid.businfo;
+	const char *speed = "unknown";
+	char width[sizeof (knp->value.c)] = "unknown";
+	uint16_t cap, linksts;
+
+	ASSERT(mutex_owned(bgep->genlock));
+
+	if (PCI_CAP_LOCATE(handle, PCI_CAP_ID_PCI_E, &cap) != DDI_SUCCESS) {
+		bge_set_char_kstat(knp++,
+		    businfo & PCISTATE_BUS_IS_PCI ? "PCI" : "PCI-X");
+		bge_set_char_kstat(knp++,
+		    businfo & PCISTATE_BUS_IS_FAST ? "fast" : "normal");
+		bge_set_char_kstat(knp++,
+		    businfo & PCISTATE_BUS_IS_32_BIT ? "32 bit" : "64 bit");
+		return;
+	}
+
+	linksts = pci_config_get16(handle, cap + PCIE_LINKSTS);
+	if (linksts != PCI_EINVAL16) {
+		switch (linksts & PCIE_LINKSTS_SPEED_MASK) {
+		case PCIE_LINKSTS_SPEED_2_5:
+			speed = "2.5 GT/s";
+			break;
+		case PCIE_LINKSTS_SPEED_5:
+			speed = "5.0 GT/s";
+			break;
+		case PCIE_LINKSTS_SPEED_8:
+			speed = "8.0 GT/s";
+			break;
+		}
+		if ((linksts & PCIE_LINKSTS_NEG_WIDTH_MASK) != 0) {
+			(void) snprintf(width, sizeof (width), "x%u",
+			    (linksts & PCIE_LINKSTS_NEG_WIDTH_MASK) >> 4);
+		}
+	}
+
+	bge_set_char_kstat(knp++, "PCI Express");
+	bge_set_char_kstat(knp++, speed);
+	bge_set_char_kstat(knp++, width);
+}
+
 static int
 bge_chipid_update(kstat_t *ksp, int flag)
 {
@@ -455,13 +507,15 @@ bge_chipid_update(kstat_t *ksp, int flag)
 	/*
 	 * Now we interpret some of the above into readable strings
 	 */
-	tmp = bgep->chipid.businfo;
-	bge_set_char_kstat(knp++,
-	    tmp & PCISTATE_BUS_IS_PCI ? "PCI" : "PCI-X");
-	bge_set_char_kstat(knp++,
-	    tmp & PCISTATE_BUS_IS_FAST ? "fast" : "normal");
-	bge_set_char_kstat(knp++,
-	    tmp & PCISTATE_BUS_IS_32_BIT ? "32 bit" : "64 bit");
+	mutex_enter(bgep->genlock);
+	bge_set_bus_kstats(bgep, knp);
+	if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK) {
+		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
+		mutex_exit(bgep->genlock);
+		return (EIO);
+	}
+	mutex_exit(bgep->genlock);
+	knp += 3;
 
 	tmp = bgep->chipid.flags;
 	bge_set_char_kstat(knp++,
