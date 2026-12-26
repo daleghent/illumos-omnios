@@ -669,34 +669,40 @@ bge_restart_copper(bge_t *bgep, boolean_t powerdown)
 	return (DDI_SUCCESS);
 }
 
+/*
+ * EEE is supported by the copper PHYs of the 5717, 5719, 5720 and 5762
+ * (5725/5727) families, in every stepping but the first 5717 one.
+ * Decide by family rather than by a list of steppings, so a stepping
+ * released after the list was written is not left out.
+ */
 boolean_t
 bge_eee_cap(bge_t * bgep)
 {
 	if (!(DEVICE_5717_SERIES_CHIPSETS(bgep) ||
-	    DEVICE_5725_SERIES_CHIPSETS(bgep))) {
+	    DEVICE_5725_SERIES_CHIPSETS(bgep)) ||
+	    (bgep->chipid.flags & CHIP_FLAG_SERDES)) {
 		/* EEE is not supported on this chip */
 		BGE_DEBUG(("bge_eee: eee not supported (device 0x%x)",
 		    bgep->chipid.device));
 		return (B_FALSE);
 	}
 
-	switch (CHIP_ASIC_REV_PROD_ID(bgep)) {
-	case CHIP_ASIC_REV_5717_B0: /* = CHIP_ASIC_REV_5718_B0 */
-	case CHIP_ASIC_REV_5717_C0:
-	/* case CHIP_ASIC_REV_5718_B0: */
-	case CHIP_ASIC_REV_5719_A0:
-	case CHIP_ASIC_REV_5719_A1:
-	case CHIP_ASIC_REV_5720_A0:
-	case CHIP_ASIC_REV_5725_A0:
-	case CHIP_ASIC_REV_5727_B0:
+	switch (CHIP_ASIC_REV(bgep)) {
+	case CHIP_ASIC_REV_5717:
+		if (CHIP_ASIC_REV_PROD_ID(bgep) == CHIP_ASIC_REV_5717_A0)
+			break;
 		return (B_TRUE);
 
-	default:
-		/* EEE is not supported on this asic rev */
-		BGE_DEBUG(("bge_eee: eee not supported (asic rev 0x%08x)",
-		    bgep->chipid.asic_rev));
-		return (B_FALSE);
+	case CHIP_ASIC_REV_5719:
+	case CHIP_ASIC_REV_5720:
+	case CHIP_ASIC_REV_5762:
+		return (B_TRUE);
 	}
+
+	/* EEE is not supported on this asic rev */
+	BGE_DEBUG(("bge_eee: eee not supported (asic rev 0x%08x)",
+	    CHIP_ASIC_REV_PROD_ID(bgep)));
+	return (B_FALSE);
 }
 
 void
@@ -783,11 +789,13 @@ bge_eee_autoneg(bge_t * bgep, boolean_t adv_100fdx, boolean_t adv_1000fdx)
 	    MII_MMD_CTRL_DATA_NOINC | MDIO_MMD_AN);
 	bge_mii_put16(bgep, MII_MMD_ADDRESS_DATA, mii_val);
 
-	/* Setup PHY DSP for EEE */
-	switch (bgep->chipid.device) {
-	case DEVICE_ID_5717:
-	case DEVICE_ID_5718:
-	case DEVICE_ID_5719:
+	/*
+	 * Setup PHY DSP for EEE.  This depends on the PHY, so go by the
+	 * chip family: several device IDs share each one.
+	 */
+	switch (CHIP_ASIC_REV(bgep)) {
+	case CHIP_ASIC_REV_5717:
+	case CHIP_ASIC_REV_5719:
 		/* If we advertised any EEE advertisements above... */
 		if (mii_val) {
 			mii_val = (MII_DSP_TAP26_ALNOKO |
@@ -796,9 +804,8 @@ bge_eee_autoneg(bge_t * bgep, boolean_t adv_100fdx, boolean_t adv_1000fdx)
 		}
 		bge_phydsp_write(bgep, MII_DSP_TAP26, mii_val);
 		/* fall through */
-	case DEVICE_ID_5720:
-	case DEVICE_ID_5725:
-	case DEVICE_ID_5727:
+	case CHIP_ASIC_REV_5720:
+	case CHIP_ASIC_REV_5762:
 		mii_val = bge_phydsp_read(bgep, MII_DSP_CH34TP2);
 		bge_phydsp_write(bgep, MII_DSP_CH34TP2,
 		    (mii_val | MII_DSP_CH34TP2_HIBW01));
@@ -823,14 +830,15 @@ bge_eee_adjust(bge_t * bgep)
 
 	bgep->eee_lpi_wait = 0;
 
-	/* Check for PHY link status */
-	if (bgep->param_link_up) {
-		BGE_DEBUG(("bge_eee_adjust: link status up"));
-
-		/*
-		 * XXX if duplex full and speed is 1000 or 100 then do the
-		 * following...
-		 */
+	/*
+	 * LPI can be used only on a link that was autonegotiated, at full
+	 * duplex, at 1000 or 100 Mb/s.
+	 */
+	if (bgep->param_link_up && bgep->param_adv_autoneg &&
+	    bgep->param_link_duplex == LINK_DUPLEX_FULL &&
+	    (bgep->param_link_speed == 1000 ||
+	    bgep->param_link_speed == 100)) {
+		BGE_DEBUG(("bge_eee_adjust: link up, full duplex"));
 
 		if (bgep->param_link_speed == 1000) {
 			BGE_DEBUG(("bge_eee_adjust: eee timing for 1000Mb"));
@@ -859,7 +867,7 @@ bge_eee_adjust(bge_t * bgep)
 			BGE_DEBUG(("bge_eee_adjust: eee negotiation failed"));
 		}
 	} else {
-		BGE_DEBUG(("bge_eee_adjust: link status down"));
+		BGE_DEBUG(("bge_eee_adjust: link down or not eligible"));
 	}
 
 	if (!bgep->eee_lpi_wait) {
@@ -881,9 +889,13 @@ bge_eee_enable(bge_t * bgep)
 {
 	uint32_t val;
 
-	/* XXX check for EEE for 5717 family... */
-
-	if (bgep->param_link_speed == 1000) {
+	/*
+	 * Only the 5717 and 5719 PHYs need the TAP26 setting, as in
+	 * bge_eee_autoneg().
+	 */
+	if (bgep->param_link_speed == 1000 &&
+	    (CHIP_ASIC_REV(bgep) == CHIP_ASIC_REV_5717 ||
+	    CHIP_ASIC_REV(bgep) == CHIP_ASIC_REV_5719)) {
 		bge_phy_toggle_auxctl_smdsp(bgep, B_TRUE);
 		bge_phydsp_write(bgep, MII_DSP_TAP26,
 		    MII_DSP_TAP26_ALNOKO | MII_DSP_TAP26_RMRXSTO);
@@ -1088,6 +1100,16 @@ bge_update_copper(bge_t *bgep)
 	 */
 	if ((*bgep->physops->phys_restart)(bgep, B_FALSE) == DDI_FAILURE)
 		return (DDI_FAILURE);
+
+	/*
+	 * Enable EEE on those chips that support it.  EEE is advertised
+	 * only through autonegotiation, and a new advertisement is used
+	 * only once that restarts, so set it up before the MII_CONTROL
+	 * write below.
+	 */
+	bge_eee_autoneg(bgep, adv_autoneg && adv_100fdx,
+	    adv_autoneg && adv_1000fdx);
+
 	bge_mii_put16(bgep, MII_AN_ADVERT, anar);
 	if (auxctrl & MII_AUX_CTRL_NORM_EXT_LOOPBACK)
 		bge_mii_put16(bgep, MII_AUX_CONTROL, auxctrl);
@@ -1126,9 +1148,6 @@ bge_update_copper(bge_t *bgep)
 		break;
 	}
 #endif	/* BGE_COPPER_WIRESPEED */
-
-	/* enable EEE on those chips that support it */
-	bge_eee_autoneg(bgep, adv_100fdx, adv_1000fdx);
 
 	return (DDI_SUCCESS);
 }
