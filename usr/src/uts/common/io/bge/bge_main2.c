@@ -4113,6 +4113,7 @@ static int
 bge_quiesce(dev_info_t *devinfo)
 {
 	bge_t *bgep = ddi_get_driver_private(devinfo);
+	uint16_t command;
 
 	if (bgep == NULL)
 		return (DDI_FAILURE);
@@ -4126,6 +4127,17 @@ bge_quiesce(dev_info_t *devinfo)
 
 	/* Stop the chip */
 	bge_chip_stop_nonblocking(bgep);
+
+	/*
+	 * Turn bus mastering off, so that the chip cannot reach host
+	 * memory while the system reboots.  After a fast reboot, the
+	 * chip reset in bge_attach() turns it on again (see
+	 * bge_chip_cfg_init()).  The device stays in D0, as bge_attach()
+	 * would not bring it back from D3.
+	 */
+	command = pci_config_get16(bgep->cfg_handle, PCI_CONF_COMM);
+	pci_config_put16(bgep->cfg_handle, PCI_CONF_COMM,
+	    command & ~PCI_COMM_ME);
 
 	return (DDI_SUCCESS);
 }
