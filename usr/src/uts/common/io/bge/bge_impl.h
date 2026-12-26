@@ -1285,7 +1285,7 @@ int bge_ape_scratchpad_write(bge_t *bgep, uint32_t dstoff, uint32_t *data, uint3
 int bge_nvmem_read32(bge_t *bgep, bge_regno_t addr, uint32_t *dp);
 int bge_nvmem_write32(bge_t *bgep, bge_regno_t addr, uint32_t *dp);
 void bge_chip_cfg_init(bge_t *bgep, chip_id_t *cidp, boolean_t enable_dma);
-int bge_chip_id_init(bge_t *bgep);
+int bge_chip_id_init(bge_t *bgep, chip_id_t *cidp);
 void bge_chip_coalesce_update(bge_t *bgep);
 int bge_chip_start(bge_t *bgep, boolean_t reset_phy);
 void bge_chip_stop(bge_t *bgep, boolean_t fault);

@@ -1993,7 +1993,7 @@ bge_get_nvmac(bge_t *bgep)
  * Determine the type of NVmem that is (or may be) attached to this chip,
  */
 static enum bge_nvmem_type
-bge_nvmem_id(bge_t *bgep)
+bge_nvmem_id(bge_t *bgep, enum bge_nvmem_media *mediap)
 {
 	enum bge_nvmem_type nvtype;
 	enum bge_nvmem_media media = BGE_NVMEDIA_UNKNOWN;
@@ -2120,7 +2120,7 @@ bge_nvmem_id(bge_t *bgep)
 		break;
 	}
 
-	bgep->chipid.nvmedia = media;
+	*mediap = media;
 
 	return (nvtype);
 }
@@ -2623,11 +2623,10 @@ bge_chip_rx_rings(bge_t *bgep, uint32_t rings)
  * of course whether the device and/or subsystem are supported!
  */
 int
-bge_chip_id_init(bge_t *bgep)
+bge_chip_id_init(bge_t *bgep, chip_id_t *cidp)
 {
 	char buf[MAXPATHLEN];		/* any risk of stack overflow?	*/
 	boolean_t dev_ok;
-	chip_id_t *cidp;
 	uint32_t subid;
 	char *devname;
 	char *sysname;
@@ -2636,7 +2635,6 @@ bge_chip_id_init(bge_t *bgep)
 	uint_t i;
 
 	dev_ok = B_FALSE;
-	cidp = &bgep->chipid;
 
 	/*
 	 * Check the PCI device ID to determine the generic chip type and
@@ -3163,6 +3161,8 @@ bge_chip_id_init(bge_t *bgep)
 	cidp->ethmax_size = ETHERMAX;
 	cidp->snd_buff_size = BGE_SEND_BUFF_SIZE_DEFAULT;
 	cidp->std_buf_size = BGE_STD_BUFF_SIZE;
+	cidp->jumbo_slots = 0;
+	cidp->recv_jumbo_size = 0;
 
 	/*
 	 * If jumbo is enabled and this kind of chipset supports jumbo feature,
@@ -3192,7 +3192,6 @@ bge_chip_id_init(bge_t *bgep)
 				    MAC_RX_MBUF_LOWAT_5717_JUMBO;
 				cidp->mbuf_hi_water = MBUF_HIWAT_5717_JUMBO;
 			}
-			cidp->jumbo_slots = 0;
 			cidp->std_buf_size = BGE_JUMBO_BUFF_SIZE;
 		} else {
 			cidp->mbuf_lo_water_rdma =
@@ -3211,7 +3210,7 @@ bge_chip_id_init(bge_t *bgep)
 	/*
 	 * Identify the NV memory type: SEEPROM or Flash?
 	 */
-	cidp->nvtype = bge_nvmem_id(bgep);
+	cidp->nvtype = bge_nvmem_id(bgep, &cidp->nvmedia);
 
 	/*
 	 * Now check what we've discovered: is this truly a supported
@@ -3235,10 +3234,14 @@ bge_chip_id_init(bge_t *bgep)
 	else
 		cidp->flags |= CHIP_FLAG_SUPPORTED;
 
+	/* Validate both the device ID and NVRAM reads before commit. */
+	err = 0;
+	if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK)
+		err = EIO;
 	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
-		return (EIO);
+		err = EIO;
 
-	return (0);
+	return (err);
 }
 
 void

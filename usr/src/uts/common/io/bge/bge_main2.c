@@ -714,8 +714,7 @@ bge_m_setprop(void *barg, const char *pr_name, mac_prop_id_t pr_num,
 	bge_t *bgep = barg;
 	int err = 0;
 	uint32_t cur_mtu, new_mtu;
-	uint32_t rx_rings, tx_rings;
-	uint32_t rx_ticks, rx_count, tx_ticks, tx_count;
+	chip_id_t next;
 	link_flowctrl_t fl;
 
 	mutex_enter(bgep->genlock);
@@ -810,39 +809,35 @@ reprogram:
 				err = EINVAL;
 				break;
 			}
-			if (bgep->bge_mac_state == BGE_MAC_STARTED) {
+			/*
+			 * An interrupt retry can retain the old allocation
+			 * with its original layout.  Keep that layout fixed.
+			 */
+			if (bgep->bge_mac_state == BGE_MAC_STARTED ||
+			    bgep->bge_chip_state == BGE_CHIP_FAULT ||
+			    bgep->bge_chip_state == BGE_CHIP_ERROR ||
+			    !(bgep->progress & PROGRESS_INTR)) {
 				err = EBUSY;
 				break;
 			}
-			bgep->chipid.default_mtu = new_mtu;
+
 			/*
-			 * bge_chip_id_init() reloads the per-chip defaults,
-			 * including the ring counts.  Attach has already set
-			 * the receive ring count from the number of MSI-X
-			 * vectors (and applied any .conf overrides), so keep
-			 * those values; otherwise RSS silently collapses to
-			 * a single ring after any MTU change.
+			 * Probe a private copy.  A failed probe must leave the
+			 * live geometry and the negotiated ring counts intact.
 			 */
-			rx_rings = bgep->chipid.rx_rings;
-			tx_rings = bgep->chipid.tx_rings;
-			rx_ticks = bgep->chipid.rx_ticks_norm;
-			rx_count = bgep->chipid.rx_count_norm;
-			tx_ticks = bgep->chipid.tx_ticks_norm;
-			tx_count = bgep->chipid.tx_count_norm;
-			if (bge_chip_id_init(bgep)) {
-				err = EINVAL;
+			next = bgep->chipid;
+			next.default_mtu = new_mtu;
+			if (bge_chip_id_init(bgep, &next) != 0) {
+				err = EIO;
 				break;
 			}
-			bgep->chipid.rx_rings = rx_rings;
-			bgep->chipid.tx_rings = tx_rings;
-			/*
-			 * bge_chip_id_init() loads the default coalescing
-			 * values, and the administrator may have changed them.
-			 */
-			bgep->chipid.rx_ticks_norm = rx_ticks;
-			bgep->chipid.rx_count_norm = rx_count;
-			bgep->chipid.tx_ticks_norm = tx_ticks;
-			bgep->chipid.tx_count_norm = tx_count;
+			next.rx_rings = bgep->chipid.rx_rings;
+			next.tx_rings = bgep->chipid.tx_rings;
+			next.rx_ticks_norm = bgep->chipid.rx_ticks_norm;
+			next.rx_count_norm = bgep->chipid.rx_count_norm;
+			next.tx_ticks_norm = bgep->chipid.tx_ticks_norm;
+			next.tx_count_norm = bgep->chipid.tx_count_norm;
+			bgep->chipid = next;
 			bgep->bge_dma_error = B_TRUE;
 			bgep->manual_reset = B_TRUE;
 			/*
@@ -4193,7 +4188,7 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 	 * Characterise the device, so we know its requirements.
 	 * Then allocate the appropriate TX and RX descriptors & buffers.
 	 */
-	if (bge_chip_id_init(bgep) == EIO) {
+	if (bge_chip_id_init(bgep, cidp) == EIO) {
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_LOST);
 		goto attach_fail;
 	}
