@@ -5926,12 +5926,11 @@ bge_intr_vec(caddr_t arg1, caddr_t arg2)
 
 	DMA_SYNC(bvp->status, DDI_DMA_SYNC_FORKERNEL);
 	if (bge_check_dma_handle(bgep, bvp->status.dma_hdl) != DDI_FM_OK) {
-		mutex_exit(rrp->rx_lock);
-		mutex_enter(bgep->genlock);
+		/* Publish against this allocation before releasing the ring. */
 		bgep->bge_dma_error = B_TRUE;
 		if (bgep->bge_chip_state == BGE_CHIP_RUNNING)
 			bgep->bge_chip_state = BGE_CHIP_ERROR;
-		mutex_exit(bgep->genlock);
+		mutex_exit(rrp->rx_lock);
 		bge_wake_factotum(bgep);
 		return (DDI_INTR_CLAIMED);
 	}
@@ -5952,7 +5951,7 @@ bge_intr_vec(caddr_t arg1, caddr_t arg2)
 
 	bvp->intr_mbox = INTERRUPT_MBOX_ENABLE(flags);
 	bge_mbx_put(bgep, bvp->intr_mbx_reg, bvp->intr_mbox);
-	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
+	if (bge_rx_acc_status(bgep) != DDI_FM_OK)
 		bgep->bge_chip_state = BGE_CHIP_ERROR;
 	mutex_exit(rrp->rx_lock);
 
@@ -6086,6 +6085,14 @@ bge_chip_factotum(caddr_t arg)
 		mutex_exit(bgep->genlock);
 		return (result);
 	}
+	/*
+	 * An RSS vector can finish after administrative stop.  Dispose
+	 * of a faulted live allocation even if the MAC is now stopped.
+	 * bge_restart() observes the separate MAC start/stop intent.
+	 */
+	if (bgep->bge_dma_error && (bgep->progress & PROGRESS_INTR))
+		bgep->bge_chip_state = BGE_CHIP_ERROR;
+
 	switch (bgep->bge_chip_state) {
 	default:
 		break;
@@ -6360,8 +6367,11 @@ bge_chip_cyclic(void *arg)
 		mutex_exit(bgep->genlock);
 	}
 
+	/* The access check clears the same handle used by reprogramming. */
+	mutex_enter(bgep->genlock);
 	switch (bgep->bge_chip_state) {
 	default:
+		mutex_exit(bgep->genlock);
 		return;
 
 	case BGE_CHIP_RUNNING:
@@ -6387,8 +6397,6 @@ bge_chip_cyclic(void *arg)
 
 		break;
 	}
-
-	mutex_enter(bgep->genlock);
 
 	if (bgep->eee_lpi_wait && !--bgep->eee_lpi_wait) {
 		BGE_DEBUG(("eee cyclic, lpi enabled"));

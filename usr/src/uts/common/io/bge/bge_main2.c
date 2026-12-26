@@ -370,8 +370,18 @@ bge_reset(bge_t *bgep, uint_t asf_mode)
 	for (ring = 0; ring < BGE_SEND_RINGS_MAX; ++ring)
 		mutex_enter(bgep->send[ring].tc_lock);
 
-	retval = bge_chip_reset(bgep, B_TRUE, asf_mode);
-	bge_reinit_rings(bgep);
+	/*
+	 * Receive can report a DMA error while we wait for its ring.
+	 * Check here for every reset caller, before touching the rings.
+	 * Let the worker dispose of them after we drop these locks.
+	 */
+	if (bgep->bge_dma_error) {
+		bgep->bge_chip_state = BGE_CHIP_ERROR;
+		retval = DDI_FAILURE;
+	} else {
+		retval = bge_chip_reset(bgep, B_TRUE, asf_mode);
+		bge_reinit_rings(bgep);
+	}
 
 	/*
 	 * Free the world ...
@@ -385,6 +395,9 @@ bge_reset(bge_t *bgep, uint_t asf_mode)
 	for (ring = BGE_RECV_RINGS_MAX; ring-- > 0; )
 		mutex_exit(bgep->recv[ring].rx_lock);
 	rw_exit(bgep->errlock);
+
+	if (bgep->bge_dma_error)
+		bge_wake_factotum(bgep);
 
 	BGE_DEBUG(("bge_reset($%p) done", (void *)bgep));
 	return (retval);
@@ -490,9 +503,13 @@ bge_m_stop(void *arg)
 	 * Just stop processing, then record new GLD state
 	 */
 	mutex_enter(bgep->genlock);
-	/* A stop changes MAC intent but must leave recovery pending. */
+	/*
+	 * Leave an error for the factotum.  It must wait for an active
+	 * interrupt to finish before stopping DMA and replacing buffers.
+	 */
 	if ((bgep->progress & PROGRESS_INTR) &&
-	    bgep->bge_chip_state != BGE_CHIP_FAULT)
+	    bgep->bge_chip_state != BGE_CHIP_FAULT &&
+	    bgep->bge_chip_state != BGE_CHIP_ERROR)
 		bge_stop(bgep);
 
 	bgep->link_state = LINK_STATE_UNKNOWN;
@@ -501,7 +518,8 @@ bge_m_stop(void *arg)
 	/*
 	 * Free the possible tx buffers allocated in tx process.
 	 */
-	if ((bgep->progress & PROGRESS_INTR) && !bgep->asf_pseudostop) {
+	if ((bgep->progress & PROGRESS_INTR) && !bgep->asf_pseudostop &&
+	    bgep->bge_chip_state != BGE_CHIP_ERROR) {
 		rw_enter(bgep->errlock, RW_WRITER);
 		for (ring = 0; ring < bgep->chipid.tx_rings; ++ring) {
 			srp = &bgep->send[ring];
@@ -533,15 +551,23 @@ bge_m_start(void *arg)
 	 * Start processing and record new GLD state
 	 */
 	mutex_enter(bgep->genlock);
-	if (!(bgep->progress & PROGRESS_INTR)) {
+	/*
+	 * A DMA error may have arrived while stop was quiescing the
+	 * device.  Do not leave the worker looking at STOPPED.
+	 */
+	if ((bgep->progress & PROGRESS_INTR) && bgep->bge_dma_error)
+		bgep->bge_chip_state = BGE_CHIP_ERROR;
+	if (!(bgep->progress & PROGRESS_INTR) ||
+	    bgep->bge_chip_state == BGE_CHIP_ERROR) {
 		/* can happen during autorecovery */
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
 		mutex_exit(bgep->genlock);
 		return (EIO);
 	}
 	if (bgep->asf_enabled) {
-		if ((bgep->asf_status == ASF_STAT_RUN) &&
-		    (bgep->asf_pseudostop)) {
+		if (bgep->asf_status == ASF_STAT_RUN &&
+		    bgep->asf_pseudostop &&
+		    bgep->bge_chip_state == BGE_CHIP_RUNNING) {
 			bgep->bge_mac_state = BGE_MAC_STARTED;
 			/* forcing a mac link update here */
 			if (bge_phys_check(bgep) || !bgep->phy_retry) {
@@ -3491,6 +3517,20 @@ bge_find_mac_address(bge_t *bgep, chip_id_t *cidp)
 	    cidp->vendor_addr.set ? "" : "not "));
 }
 
+/*
+ * Receive callbacks cannot take genlock under the ring lock.  Observe
+ * errors here, but leave the shared handle for the serialized owner or
+ * the recovery worker to clear.
+ */
+int
+bge_rx_acc_status(bge_t *bgep)
+{
+	ddi_fm_error_t de;
+
+	ddi_fm_acc_err_get(bgep->io_handle, &de, DDI_FME_VERSION);
+	return (de.fme_status);
+}
+
 /*ARGSUSED*/
 int
 bge_check_acc_handle(bge_t *bgep, ddi_acc_handle_t handle)
@@ -4655,7 +4695,9 @@ bge_suspend(bge_t *bgep)
 	 * code here.
 	 */
 	/* Do not turn an outstanding recovery into a permanent stop. */
-	if (!bgep->rings_live || bgep->bge_chip_state == BGE_CHIP_FAULT) {
+	if (!bgep->rings_live || bgep->bge_dma_error ||
+	    bgep->bge_chip_state == BGE_CHIP_ERROR ||
+	    bgep->bge_chip_state == BGE_CHIP_FAULT) {
 		mutex_exit(bgep->genlock);
 		return (DDI_FAILURE);
 	}

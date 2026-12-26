@@ -1363,6 +1363,7 @@ extern uint32_t bge_debug;
 /* bge_main.c */
 int bge_restart(bge_t *bgep, boolean_t reset_phy);
 int bge_check_acc_handle(bge_t *bgep, ddi_acc_handle_t handle);
+int bge_rx_acc_status(bge_t *);
 int bge_check_dma_handle(bge_t *bgep, ddi_dma_handle_t handle);
 void bge_init_rings(bge_t *bgep);
 void bge_fini_rings(bge_t *bgep);

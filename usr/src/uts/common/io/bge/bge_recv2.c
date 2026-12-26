@@ -352,7 +352,7 @@ bge_receive_ring(bge_t *bgep, recv_ring_t *rrp)
 
 	if (!fatal)
 		bge_mbx_put(bgep, rrp->chip_mbx_reg, rrp->rx_next);
-	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
+	if (bge_rx_acc_status(bgep) != DDI_FM_OK)
 		bgep->bge_chip_state = BGE_CHIP_ERROR;
 	return (head);
 }
@@ -440,7 +440,7 @@ bge_poll_ring(void *arg, int bytes_to_pickup)
 
 	if (!fatal)
 		bge_mbx_put(bgep, rrp->chip_mbx_reg, rrp->rx_next);
-	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
+	if (bge_rx_acc_status(bgep) != DDI_FM_OK)
 		bgep->bge_chip_state = BGE_CHIP_ERROR;
 	mutex_exit(rrp->rx_lock);
 	rw_exit(bgep->errlock);
