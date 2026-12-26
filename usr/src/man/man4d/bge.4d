@@ -1,9 +1,10 @@
 '\" te
 .\"  Copyright (c) 2008, Sun Microsystems, Inc.  All Rights Reserved
+.\" Copyright 2026 RackTop Systems, Inc.
 .\" The contents of this file are subject to the terms of the Common Development and Distribution License (the "License").  You may not use this file except in compliance with the License.
 .\" You can obtain a copy of the license at usr/src/OPENSOLARIS.LICENSE or http://www.opensolaris.org/os/licensing.  See the License for the specific language governing permissions and limitations under the License.
 .\" When distributing Covered Code, include this CDDL HEADER in each file and include the License file at usr/src/OPENSOLARIS.LICENSE.  If applicable, add the following below this CDDL HEADER, with the fields enclosed by brackets "[]" replaced with your own identifying information: Portions Copyright [yyyy] [name of copyright owner]
-.TH BGE 4D "Apr 9, 2008"
+.TH BGE 4D "Dec 26, 2026"
 .SH NAME
 bge \- SUNW,bge Gigabit Ethernet driver for Broadcom BCM57xx
 .SH SYNOPSIS
@@ -18,12 +19,20 @@ bge \- SUNW,bge Gigabit Ethernet driver for Broadcom BCM57xx
 The \fBbge\fR Gigabit Ethernet driver is a multi-threaded, loadable, clonable,
 GLD-based STREAMS driver supporting the Data Link Provider Interface,
 \fBdlpi\fR(4P), on Broadcom BCM57xx
-(BCM5700/5701/5703/5704/5705/5705M/5714/5721/5751/5751M/5782/5788 on x86)
-Gigabit Ethernet controllers fitted to the system motherboard. With the
-exception of BCM5700/BCM5701/BCM5704S, these devices incorporate both MAC and
-PHY functions and provide three-speed (copper) Ethernet operation on the RJ-45
-connectors. (BCM5700/BCM5701/BCM5704S do not have a PHY integrated into the MAC
-chipset.)
+(BCM5700, 5701, 5702, 5703, 5704, 5705, 5714, 5715, 5717, 5718, 5719, 5720,
+5721, 5722, 5723, 5724, 5725, 5727, 5751, 5752, 5753, 5754, 5755, 5756, 5761,
+5764, 5780, 5782, 5785, 5787, 5788, 5789, 5906, 57761, 57762, 57765, 57766,
+57780, 57781, 57782, 57785, 57786, 57791, 57795, and their variants)
+Gigabit Ethernet controllers on the system motherboard or an add-in adapter.
+With the exception of BCM5700/BCM5701/BCM5704S, these devices incorporate both
+MAC and PHY functions and provide three-speed (copper) Ethernet operation on the
+RJ-45 connectors. (BCM5700/BCM5701/BCM5704S do not have a PHY integrated into
+the MAC chipset.) The BCM5906, BCM5906M, and BCM5702FE are Fast Ethernet devices
+and run only at 10 and 100 Mbps. The SerDes (fiber) variants run only at 1000
+Mbps.
+.sp
+.LP
+The BCM5700 is recognized but not supported. The driver does not attach to it.
 .sp
 .LP
 The \fBbge\fR driver functions include controller initialization, frame
@@ -44,8 +53,7 @@ link partner's advertised capabilities.
 .sp
 .LP
 The cloning character-special device, \fB/dev/bge\fR, is used to access all
-BCM57xx devices ( (BCM5700/5701/5703/5704, 5705/5714/5721/5751/5751M/5782 on
-x86) fitted to the system motherboard.
+BCM57xx devices on the system motherboard or an add-in adapter.
 .sp
 .LP
 The \fBbge\fR driver is managed by the \fBdladm\fR(8) command line utility,
@@ -111,7 +119,7 @@ particular Service Access Point (SAP) with the stream.
 .LP
 By default, the \fBbge\fR driver performs auto-negotiation to select the link
 speed and mode. Link speed and mode can be any one of the following, (as
-described in the \fI IEEE803.2\fR standard):
+described in the \fIIEEE 802.3\fR standard):
 .RS +4
 .TP
 .ie t \(bu
@@ -174,7 +182,7 @@ Alternatively, you can set the capabilities advertised by the \fBbge\fR device
 using \fBdladm\fR(8). The driver supports a number of parameters whose names
 begin with \fBen_\fR (see below). Each of these parameters contains a boolean
 value that determines whether the device advertises that mode of operation. If
-\fBen_autoneg_cap\fR is set to 0, the driver forces the mode of operation
+\fBadv_autoneg_cap\fR is set to 0, the driver forces the mode of operation
 selected by the first non-zero parameter in priority order as  listed below:
 .sp
 .in +2
@@ -197,8 +205,8 @@ capabilities, enter (as super-user):
 .sp
 .in +2
 .nf
-# dladm set-linkprop -p enable_1000hdx_cap=0  bge2
-# dladm set-linkprop -p enable_1000fdx_cap=0 bge2
+# dladm set-linkprop -p en_1000hdx_cap=0 bge2
+# dladm set-linkprop -p en_1000fdx_cap=0 bge2
 .fi
 .in -2
 
@@ -244,22 +252,261 @@ link_state
 
 .sp
 .LP
-The default MTU is 1500. To enable Jumbo Frames support, you can configure the
-\fBbge\fR driver by defining the default_mtu property via \fBdladm\fR(8) or in
-\fBdriver.conf\fR(5) to greater than 1500 bytes (for example:
-default_mtu=9000). Note that the largest jumbo size supported by bge is 9000
-bytes. Additionally, not all bge-derived devices currently support Jumbo
-Frames. The following devices  support Jumbo Frames up to 9KB:  BCM5700, 5701,
-5702, 5703C, 5703S, 5704C, 5704S, 5714C, 5714S, 5715C and 5715S. Other devices
-currently do not support Jumbo Frames.
+The default MTU is 1500. To enable Jumbo Frames support, set the \fBmtu\fR link
+property to a value greater than 1500 bytes with \fBdladm\fR(8). The link must
+not be in use when the property is changed. For example, to set an MTU of 9000
+on device \fBbge0\fR, enter (as super-user):
+.sp
+.in +2
+.nf
+# dladm set-linkprop -p mtu=9000 bge0
+.fi
+.in -2
+
+.sp
+.LP
+The MTU can also be set with the \fBdefault_mtu\fR property in \fBbge.conf\fR.
+The largest MTU supported by bge is 9000 bytes.
+.sp
+.LP
+Not all bge-derived devices support Jumbo Frames. The following devices support
+Jumbo Frames up to 9KB: BCM5701, 5702, 5703, 5704, 5714, 5715, 5717, 5718, 5719,
+5720, 5724, 5725, 5727, 5780, 57761, 57762, 57765, 57766, 57781, 57782, 57785,
+57786, 57791, and 57795. The first stepping of the BCM5719 (A0) is an exception.
+Jumbo Frames do not work on it, and the driver rejects an MTU above 1500.
+.SS "Receive side scaling and MSI-X"
+.sp
+.LP
+The driver uses MSI-X interrupts on the BCM5717, 5718, 5719, 5720, 5724, 5725,
+and 5727 when the system can supply them. Vector 0 handles link events, errors,
+and the transmit ring. Up to four additional vectors each handle one receive
+ring. The chip assigns each IPv4 or IPv6 flow to a receive ring by hashing its
+addresses, and also its port numbers if the flow is TCP. Receive processing can
+then run on several CPUs at once.
+.sp
+.LP
+If the system grants fewer vectors than the driver requests, the driver uses
+fewer receive rings. If MSI-X is not available, the driver tries MSI and then
+fixed interrupts, and uses a single receive ring. When a vector stops delivering
+interrupts, the driver re-enables it and increments the \fBmissed_intrs\fR
+statistic.
+.sp
+.LP
+The \fBbge-rx-rings\fR property in \fBbge.conf\fR sets the number of receive
+rings.
+.sp
+.LP
+The \fBbge_msix_enable\fR variable controls whether the driver uses MSI-X. The
+default is 1. Set it to 0 to disable MSI-X on all bge devices, even if the
+device and the system support it. Each device then uses one MSI or fixed
+interrupt and one receive ring, and ignores \fBbge-rx-rings\fR. This is a
+kernel variable and cannot be set in \fBbge.conf\fR. To disable MSI-X, add the
+following line to \fB/etc/system\fR and reboot. See \fBsystem\fR(5).
+.sp
+.in +2
+.nf
+set bge:bge_msix_enable = 0
+.fi
+.in -2
+
+.SS "Checksum and segmentation offload"
+.sp
+.LP
+The driver offloads TCP and UDP checksums for both IPv4 and IPv6. The chip can
+find the TCP or UDP header of an IPv6 packet only if it directly follows the
+IPv6 header. If a packet has extension headers, the driver computes the checksum
+in software. Packets that the driver cannot checksum are dropped and counted in
+the \fBtx_cksum_drop\fR statistic.
+.sp
+.LP
+TCP large segment offload for IPv4 and IPv6 is available on the BCM5717, 5718,
+5719, 5720, and 5724, but not on the first stepping of the BCM5719 (A0). To
+disable large segment offload, set \fBbge_lso_enable\fR to 0 in
+\fBsystem\fR(5). The \fBtx_lso\fR statistic counts the large segments that were
+sent, and \fBtx_lso_drop\fR counts those that were dropped because the chip
+could not accept them.
+.SS "Interrupt coalescing"
+.sp
+.LP
+The \fB_rx_intr_coalesce_blank_time\fR and \fB_tx_intr_coalesce_blank_time\fR
+link properties set how long the chip waits before it interrupts, in ticks
+(1 to 1023). The \fB_rx_intr_coalesce_pkt_cnt\fR and
+\fB_tx_intr_coalesce_pkt_cnt\fR link properties set how many frames it waits for
+(0 to 255). These are private \fBdladm\fR(8) properties. Their values are
+preserved when the MTU changes.
+.SS "Energy Efficient Ethernet"
+.sp
+.LP
+The driver supports IEEE 802.3az Energy Efficient Ethernet at 100 and 1000 Mbps
+on the copper ports of the BCM5717, 5718, 5719, 5720, 5724, 5725, and 5727. The
+first stepping of the BCM5717 (A0) does not support it. Energy Efficient
+Ethernet is disabled by default. To enable it, set the \fBbge-eee\fR property to
+1 in \fBbge.conf\fR.
+.SS "Loopback"
+.sp
+.LP
+The driver supports the \fBLB_GET_INFO_SIZE\fR, \fBLB_GET_INFO\fR,
+\fBLB_GET_MODE\fR, and \fBLB_SET_MODE\fR loopback ioctls. All devices support
+normal operation and PHY loopback. MAC loopback is available on all devices
+except the BCM5719.
+.sp
+.LP
+External loopback requires a loopback connector and can run at 10, 100, or 1000
+Mbps. Fast Ethernet devices do not support it at 1000 Mbps, and the SerDes
+variants support it only at 1000 Mbps.
+.SS "Driver configuration file"
+.sp
+.LP
+The driver reads the properties below from \fB/kernel/drv/bge.conf\fR when it
+attaches to a device. They can be set for all devices or for a single device, as
+described in \fBdriver.conf\fR(5). Changes to the file take effect when the
+driver is next loaded, which is normally after a reboot. The driver uses its own
+default for any property that is not set.
+.sp
+.LP
+The driver observes the \fBadv_*\fR, \fBtransfer-speed\fR, \fBspeed\fR,
+\fBfull-duplex\fR, and \fBdefault_mtu\fR properties, but the recommended way to
+change these settings is to set link properties on each interface with
+\fBdladm set-linkprop\fR. Link properties set with \fBdladm\fR(8) override the
+values in \fBbge.conf\fR.
+.sp
+.ne 2
+.na
+\fBadv_autoneg_cap\fR
+.ad
+.RS 27n
+Set to 0 to disable auto-negotiation. The driver then forces the first enabled
+mode in the priority order shown above. The default is 1.
+.RE
+
+.sp
+.ne 2
+.na
+\fBadv_1000fdx_cap\fR
+.br
+\fBadv_1000hdx_cap\fR
+.br
+\fBadv_100fdx_cap\fR
+.br
+\fBadv_100hdx_cap\fR
+.br
+\fBadv_10fdx_cap\fR
+.br
+\fBadv_10hdx_cap\fR
+.ad
+.RS 27n
+Set to 0 to disable the corresponding speed and duplex mode. The default is 1.
+The exception is \fBadv_1000hdx_cap\fR, which defaults to 0 on BCM5717, 5718,
+5719, 5720, and 5724 adapters whose NVRAM requests it.
+The 1000 Mbps properties have no effect on Fast Ethernet devices, and the 10 and
+100 Mbps properties have no effect on the SerDes variants.
+.RE
+
+.sp
+.ne 2
+.na
+\fBadv_pause_cap\fR
+.br
+\fBadv_asym_pause_cap\fR
+.ad
+.RS 27n
+Set to 0 to stop advertising symmetric or asymmetric flow control. The default
+is 1.
+.RE
+
+.sp
+.ne 2
+.na
+\fBtransfer-speed\fR
+.ad
+.RS 27n
+Set to 10, 100, or 1000 to restrict auto-negotiation to that speed in Mbps. This
+property enables auto-negotiation and overrides the \fBadv_*\fR speed and duplex
+properties. Other values are ignored.
+.RE
+
+.sp
+.ne 2
+.na
+\fBspeed\fR
+.br
+\fBfull-duplex\fR
+.ad
+.RS 27n
+Disable auto-negotiation and force the link to one mode. The \fBspeed\fR
+property can be 10, 100, or 1000, and \fBfull-duplex\fR can be 0 or 1. If only
+one of them is set, the driver uses the highest supported speed or full-duplex
+for the other. These properties override \fBtransfer-speed\fR and the
+\fBadv_*\fR speed and duplex properties.
+.RE
+
+.sp
+.ne 2
+.na
+\fBdefault_mtu\fR
+.ad
+.RS 27n
+The MTU, from 1500 to 9000 bytes. The default is 1500, which is also used if the
+value is out of range or the device does not support Jumbo Frames.
+.RE
+
+.sp
+.ne 2
+.na
+\fBbge-eee\fR
+.ad
+.RS 27n
+Set to 1 to enable Energy Efficient Ethernet on devices that support it. The
+default is 0.
+.RE
+
+.sp
+.ne 2
+.na
+\fBbge-rx-rings\fR
+.ad
+.RS 27n
+The number of receive rings, from 1 to 4. A higher value is reduced to 4. The
+default is 4 on the BCM5701, 5702, 5703, and 5704. It is also 4 on the devices
+that use MSI-X, or the number of CPUs if there are fewer than 4. Those devices
+use one receive ring if MSI-X is not available or is disabled. All other devices
+have one receive ring and ignore this property.
+.RE
+
+.sp
+.ne 2
+.na
+\fBbge-tx-rings\fR
+.ad
+.RS 27n
+The number of transmit rings, from 1 to 4, on the BCM5701, 5702, 5703, and 5704.
+The default is 1. The driver sends on only one ring, so a higher value has no
+benefit. All other devices ignore this property.
+.RE
+
+.sp
+.ne 2
+.na
+\fBlocal-mac-address\fR
+.ad
+.RS 27n
+A MAC address to use in place of the factory address, given as six integers
+separated by commas. Set this property only for a single device.
+.RE
+
+.sp
+.LP
+The \fBadv_*\fR properties accept only 0 and 1, and other values are ignored.
+Forcing a mode that the link partner does not use can leave the link down or
+cause a duplex mismatch with heavy packet loss.
 .SH FILES
 .sp
 .ne 2
 .na
-\fB\fB/kernel/drv/bge*\fR\fR
+\fB\fB/kernel/drv/bge.conf\fR\fR
 .ad
 .RS 27n
-32-bit ELF kernel module. (x86)
+Driver configuration file.
 .RE
 
 .sp
@@ -269,15 +516,6 @@ currently do not support Jumbo Frames.
 .ad
 .RS 27n
 64-bit ELF kernel module (x86).
-.RE
-
-.sp
-.ne 2
-.na
-\fB\fB/kernel/drv/sparcv9/bge\fR\fR
-.ad
-.RS 27n
-64-bit ELF kernel module (SPARC).
 .RE
 
 .SH ATTRIBUTES
@@ -293,7 +531,7 @@ c | c
 l | l .
 ATTRIBUTE TYPE	ATTRIBUTE VALUE
 _
-Architecture	SPARC, x86
+Architecture	x86
 .TE
 
 .SH SEE ALSO
@@ -302,6 +540,7 @@ Architecture	SPARC, x86
 .BR streamio (4I),
 .BR dlpi (4P),
 .BR driver.conf (5),
+.BR system (5),
 .BR attributes (7),
 .BR dladm (8)
 .sp
