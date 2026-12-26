@@ -88,10 +88,11 @@ bge_refill(bge_t *bgep, buff_ring_t *brp, sw_rbd_t *srbdp)
 }
 
 static mblk_t *bge_receive_packet(bge_t *bgep, bge_rbd_t *hw_rbd_p,
-    recv_ring_t *rrp);
+    recv_ring_t *rrp, boolean_t *fatal);
 
 static mblk_t *
-bge_receive_packet(bge_t *bgep, bge_rbd_t *hw_rbd_p, recv_ring_t *rrp)
+bge_receive_packet(bge_t *bgep, bge_rbd_t *hw_rbd_p, recv_ring_t *rrp,
+    boolean_t *fatal)
 {
 	bge_rbd_t hw_rbd;
 	buff_ring_t *brp;
@@ -205,6 +206,8 @@ bge_receive_packet(bge_t *bgep, bge_rbd_t *hw_rbd_p, recv_ring_t *rrp)
 	 */
 	DMA_SYNC(srbdp->pbuf, DDI_DMA_SYNC_FORKERNEL);
 	if (bge_check_dma_handle(bgep, srbdp->pbuf.dma_hdl) != DDI_FM_OK) {
+		freemsg(mp);
+		*fatal = B_TRUE;
 		bgep->bge_dma_error = B_TRUE;
 		bgep->bge_chip_state = BGE_CHIP_ERROR;
 		return (NULL);
@@ -279,6 +282,7 @@ error:
 	 * (rather than merely packet data) appears corrupted.
 	 * The factotum will attempt to reset-and-recover.
 	 */
+	*fatal = B_TRUE;
 	bgep->bge_chip_state = BGE_CHIP_ERROR;
 	bge_fm_ereport(bgep, DDI_FM_DEVICE_INVAL_STATE);
 	return (NULL);
@@ -305,6 +309,7 @@ bge_receive_ring(bge_t *bgep, recv_ring_t *rrp)
 	mblk_t *head;
 	mblk_t **tail;
 	mblk_t *mp;
+	boolean_t fatal = B_FALSE;
 	int recv_cnt = 0;
 
 	ASSERT(mutex_owned(rrp->rx_lock));
@@ -334,16 +339,19 @@ bge_receive_ring(bge_t *bgep, recv_ring_t *rrp)
 
 	while ((slot != *rrp->prod_index_p) && /* Note: volatile	*/
 	    (recv_cnt < BGE_MAXPKT_RCVED)) {
-		if ((mp = bge_receive_packet(bgep, &hw_rbd_p[slot], rrp))
-		    != NULL) {
+		mp = bge_receive_packet(bgep, &hw_rbd_p[slot], rrp, &fatal);
+		if (mp != NULL) {
 			*tail = mp;
 			tail = &mp->b_next;
 			recv_cnt++;
+		} else if (fatal) {
+			break;
 		}
 		rrp->rx_next = slot = NEXT(slot, rrp->desc.nslots);
 	}
 
-	bge_mbx_put(bgep, rrp->chip_mbx_reg, rrp->rx_next);
+	if (!fatal)
+		bge_mbx_put(bgep, rrp->chip_mbx_reg, rrp->rx_next);
 	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
 		bgep->bge_chip_state = BGE_CHIP_ERROR;
 	return (head);
@@ -372,6 +380,7 @@ bge_poll_ring(void *arg, int bytes_to_pickup)
 	bge_rbd_t *hw_rbd_p;
 	uint64_t slot;
 	mblk_t *head;
+	boolean_t fatal = B_FALSE;
 	mblk_t **tail;
 	mblk_t *mp;
 	size_t sz = 0;
@@ -418,16 +427,19 @@ bge_poll_ring(void *arg, int bytes_to_pickup)
 
 	/* Note: volatile */
 	while ((slot != *rrp->prod_index_p) && (sz <= bytes_to_pickup)) {
-		if ((mp = bge_receive_packet(bgep, &hw_rbd_p[slot], rrp))
-		    != NULL) {
+		mp = bge_receive_packet(bgep, &hw_rbd_p[slot], rrp, &fatal);
+		if (mp != NULL) {
 			*tail = mp;
 			sz += msgdsize(mp);
 			tail = &mp->b_next;
+		} else if (fatal) {
+			break;
 		}
 		rrp->rx_next = slot = NEXT(slot, rrp->desc.nslots);
 	}
 
-	bge_mbx_put(bgep, rrp->chip_mbx_reg, rrp->rx_next);
+	if (!fatal)
+		bge_mbx_put(bgep, rrp->chip_mbx_reg, rrp->rx_next);
 	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
 		bgep->bge_chip_state = BGE_CHIP_ERROR;
 	mutex_exit(rrp->rx_lock);
