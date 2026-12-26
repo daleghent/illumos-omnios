@@ -4149,6 +4149,39 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 }
 
 /*
+ * The 5719 and 5720 can stall transmit DMA after power-on when the bootcode
+ * leaves a read DMA channel length larger than the MTU.  The chip then
+ * miscalculates the TX mbuf space it needs.  The workaround bit in the read
+ * DMA correction register avoids this, and can be cleared again once the
+ * chip has sent more frames than there are read DMA channels.  The bit
+ * differs between the two chips; this returns it, or 0 for other chips.
+ */
+static uint32_t
+bge_rdma_tx_length_wa(bge_t *bgep)
+{
+	switch (bgep->chipid.device) {
+	case DEVICE_ID_5719:
+		return (RDMA_CORR_CTRL_TX_LENGTH_WA_5719);
+	case DEVICE_ID_5720:
+		return (RDMA_CORR_CTRL_TX_LENGTH_WA_5720);
+	default:
+		return (0);
+	}
+}
+
+/*
+ * Packets sent since attach, from the statistics register totals
+ */
+static uint64_t
+bge_stats_tx_pkts(bge_t *bgep)
+{
+	bge_statistics_reg_t *pstats = bgep->pstats;
+
+	return (pstats->ifHCOutUcastPkts + pstats->ifHCOutMulticastPkts +
+	    pstats->ifHCOutBroadcastPkts);
+}
+
+/*
  * bge_chip_start() -- start the chip transmitting and/or receiving,
  * including enabling interrupts
  */
@@ -4550,7 +4583,7 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	 * and BCM5715.
 	 */
 
-	if (bgep->chipid.device == DEVICE_ID_5719) {
+	if (bge_rdma_tx_length_wa(bgep) != 0) {
 		for (i = 0; i < BGE_NUM_RDMA_CHANNELS; i++) {
 			if (bge_reg_get32(bgep, (BGE_RDMA_LENGTH + (i << 2))) >
 			    bgep->chipid.default_mtu)
@@ -4558,9 +4591,10 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 		}
 		if (i < BGE_NUM_RDMA_CHANNELS) {
 			regval = bge_reg_get32(bgep, RDMA_CORR_CTRL_REG);
-			regval |= RDMA_CORR_CTRL_TX_LENGTH_WA;
+			regval |= bge_rdma_tx_length_wa(bgep);
 			bge_reg_put32(bgep, RDMA_CORR_CTRL_REG, regval);
-			bgep->rdma_length_bug_on_5719 = B_TRUE;
+			bgep->rdma_length_bug = B_TRUE;
+			bgep->rdma_tx_base = bge_stats_tx_pkts(bgep);
 		}
 	}
 
@@ -5411,15 +5445,18 @@ bge_chip_cyclic(void *arg)
 		bge_eee_enable(bgep);
 	}
 
-	if (bgep->rdma_length_bug_on_5719) {
-		if ((bge_reg_get32(bgep, STAT_IFHCOUT_UPKGS_REG) +
-		     bge_reg_get32(bgep, STAT_IFHCOUT_MPKGS_REG) +
-		     bge_reg_get32(bgep, STAT_IFHCOUT_BPKGS_REG)) >
+	if (bgep->rdma_length_bug) {
+		/*
+		 * Count from the statistics totals, which are updated below:
+		 * reading the registers here would take the packets out of
+		 * them.
+		 */
+		if (bge_stats_tx_pkts(bgep) - bgep->rdma_tx_base >
 		    BGE_NUM_RDMA_CHANNELS) {
 			regval = bge_reg_get32(bgep, RDMA_CORR_CTRL_REG);
-			regval &= ~RDMA_CORR_CTRL_TX_LENGTH_WA;
+			regval &= ~bge_rdma_tx_length_wa(bgep);
 			bge_reg_put32(bgep, RDMA_CORR_CTRL_REG, regval);
-			bgep->rdma_length_bug_on_5719 = B_FALSE;
+			bgep->rdma_length_bug = B_FALSE;
 		}
 	}
 

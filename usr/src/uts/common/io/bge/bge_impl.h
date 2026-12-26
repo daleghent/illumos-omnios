@@ -917,7 +917,8 @@ typedef struct bge {
 	uint64_t		tx_resched;
 	uint32_t		factotum_flag;	/* softint pending	*/
 	uintptr_t		pagemask;
-	boolean_t		rdma_length_bug_on_5719;
+	boolean_t		rdma_length_bug;
+	uint64_t		rdma_tx_base;	/* TX packets at start */
 
 	/*
 	 * NDD parameters (protected by genlock)
