@@ -4238,11 +4238,19 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 			bge_reg_get32(bgep, MEMORY_ARBITER_MODE_REG) |
 			MEMORY_ARBITER_ENABLE);
 
-		if (asf_mode == ASF_MODE_INIT) {
+		/*
+		 * A caller may have paused firmware before stopping the
+		 * chip.  Each reset consumes that preparation, even when
+		 * startup later fails and the heartbeat stays stopped.
+		 */
+		if (asf_mode == ASF_MODE_INIT ||
+		    (asf_mode == ASF_MODE_POST_INIT &&
+		    !bgep->asf_init_prepared)) {
 			bge_asf_pre_reset_operations(bgep, BGE_INIT_RESET);
 		} else if (asf_mode == ASF_MODE_SHUTDOWN) {
 			bge_asf_pre_reset_operations(bgep, BGE_SHUTDOWN_RESET);
 		}
+		bgep->asf_init_prepared = B_FALSE;
 	}
 
 	/*
@@ -4754,6 +4762,7 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	uint32_t stats_mask;
 	uint32_t dma_wrprio;
 	uint64_t ring;
+	link_state_t state = LINK_STATE_UNKNOWN;
 	bge_rcb_t unused_rcb;
 	uint32_t reg;
 	uint32_t regval;
@@ -5460,7 +5469,7 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 		/* Publish only a valid sample or an established MAC loop. */
 		bgep->link_state = LINK_STATE_UNKNOWN;
 		if (bge_phys_check(bgep) || bgep->mac_lb_link) {
-			bgep->link_state = bgep->param_link_up ?
+			state = bgep->param_link_up ?
 			    LINK_STATE_UP : LINK_STATE_DOWN;
 			bge_sync_mac_modes(bgep);
 		}
@@ -5523,12 +5532,21 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 		    bgep->chipid.mask_pci_int);
 
 	if (bge_check_acc_handle(bgep, bgep->cfg_handle) != DDI_FM_OK ||
-	    bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
+	    bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK) {
+		/*
+		 * The link check consumed lb_recheck, but MAC has not yet
+		 * seen the result.  Repeat the check on the next restart.
+		 */
+		if (reset_phys)
+			bgep->lb_recheck = B_TRUE;
 		goto start_failed;
+	}
 
 	bgep->bge_chip_state = BGE_CHIP_RUNNING;
-	if (reset_phys)
-		mac_link_update(bgep->mh, bgep->link_state);
+	if (reset_phys) {
+		bgep->link_state = state;
+		mac_link_update(bgep->mh, state);
+	}
 	return (DDI_SUCCESS);
 
 start_failed:
@@ -6158,6 +6176,8 @@ bge_chip_factotum(caddr_t arg)
 					    DDI_SERVICE_RESTORED);
 				}
 			}
+			/* A failed restart begins a new fault. */
+			bgep->manual_reset = B_FALSE;
 		}
 		break;
 	}
@@ -6990,9 +7010,16 @@ bge_diag_ioctl(bge_t *bgep, int cmd, mblk_t *mp, struct iocblk *iocp)
 		/*
 		 * Reset and reinitialise the 570x hardware
 		 */
-		bgep->bge_chip_state = BGE_CHIP_FAULT;
-		ddi_trigger_softintr(bgep->factotum_id);
-		(void) bge_restart(bgep, cmd == BGE_HARD_RESET);
+		if (bge_restart(bgep, cmd == BGE_HARD_RESET) !=
+		    DDI_SUCCESS) {
+			/* An early failure can precede the link check. */
+			if (cmd == BGE_HARD_RESET)
+				bgep->lb_recheck = B_TRUE;
+			bgep->bge_chip_state = BGE_CHIP_ERROR;
+			bge_wake_factotum(bgep);
+			iocp->ioc_error = EIO;
+			return (IOC_INVAL);
+		}
 		return (IOC_ACK);
 	}
 
@@ -7327,6 +7354,8 @@ bge_asf_pre_reset_operations(bge_t *bgep, uint32_t mode)
 	uint32_t event;
 
 	ASSERT(bgep->asf_enabled);
+
+	bgep->asf_init_prepared = (mode == BGE_INIT_RESET);
 
 	/* Issues "pause firmware" command and wait for ACK */
 	bge_nic_put32(bgep, BGE_CMD_MAILBOX, BGE_CMD_NICDRV_PAUSE_FW);

@@ -600,7 +600,9 @@ bge_unicst_set(void *arg, const uint8_t *macaddr, int slot)
 	 * Sync the chip's idea of the address too ...
 	 */
 	mutex_enter(bgep->genlock);
-	if (!(bgep->progress & PROGRESS_INTR)) {
+	if (!(bgep->progress & PROGRESS_INTR) ||
+	    bgep->bge_chip_state == BGE_CHIP_ERROR ||
+	    bgep->bge_chip_state == BGE_CHIP_FAULT) {
 		/* can happen during autorecovery */
 		ddi_fm_service_impact(bgep->devinfo, DDI_SERVICE_DEGRADED);
 		mutex_exit(bgep->genlock);
@@ -635,6 +637,9 @@ bge_unicst_set(void *arg, const uint8_t *macaddr, int slot)
 		bge_chip_stop(bgep, B_FALSE);
 
 		if (bge_restart(bgep, B_FALSE) == DDI_FAILURE) {
+			/* The heartbeat and chip are both stopped. */
+			bgep->bge_chip_state = BGE_CHIP_ERROR;
+			bge_wake_factotum(bgep);
 			(void) bge_check_acc_handle(bgep, bgep->cfg_handle);
 			(void) bge_check_acc_handle(bgep, bgep->io_handle);
 			ddi_fm_service_impact(bgep->devinfo,
@@ -669,8 +674,6 @@ bge_unicst_set(void *arg, const uint8_t *macaddr, int slot)
 
 	return (0);
 }
-
-extern void bge_wake_factotum(bge_t *);
 
 static boolean_t
 bge_param_locked(mac_prop_id_t pr_num)
@@ -2257,6 +2260,19 @@ bge_m_ioctl(void *arg, queue_t *wq, mblk_t *mp)
 		/* can happen during autorecovery */
 		mutex_exit(bgep->genlock);
 		miocnak(wq, mp, 0, EIO);
+		return;
+	}
+
+	/*
+	 * Recovery owes MAC a link update.  Neither a second loopback
+	 * request nor a diagnostic restart may consume the recheck.
+	 */
+	if ((cmd == LB_SET_MODE || cmd == BGE_PHY_RESET ||
+	    cmd == BGE_SOFT_RESET || cmd == BGE_HARD_RESET) &&
+	    (bgep->bge_chip_state == BGE_CHIP_ERROR ||
+	    bgep->bge_chip_state == BGE_CHIP_FAULT)) {
+		mutex_exit(bgep->genlock);
+		miocnak(wq, mp, 0, EBUSY);
 		return;
 	}
 

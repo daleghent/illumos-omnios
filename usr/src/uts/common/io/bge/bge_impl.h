@@ -1035,6 +1035,7 @@ typedef struct bge {
 	boolean_t		asf_wordswapped;
 	boolean_t		asf_newhandshake;
 	boolean_t		asf_pseudostop;
+	boolean_t		asf_init_prepared;	/* one reset only */
 
 	uint32_t		asf_status;
 	timeout_id_t		asf_timeout_id;
@@ -1316,6 +1317,7 @@ int bge_chip_sync(bge_t *bgep, boolean_t asf_keeplive);
 void bge_chip_blank(void *arg, time_t ticks, uint_t count, int flag);
 extern mblk_t *bge_poll_ring(void *, int);
 mblk_t *bge_receive_ring(bge_t *bgep, recv_ring_t *rrp);
+void bge_wake_factotum(bge_t *bgep);
 uint_t bge_chip_factotum(caddr_t arg);
 void bge_chip_cyclic(void *arg);
 void bge_chip_led_update(bge_t *bgep);
