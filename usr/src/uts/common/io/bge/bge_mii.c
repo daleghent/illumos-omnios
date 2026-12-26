@@ -1412,6 +1412,83 @@ static const phys_ops_t copper_ops = {
 #define	BGE_DBG		BGE_DBG_SERDES	/* debug flag for this code	*/
 
 /*
+ * These parts have an MDIO SerDes PHY.  The old transmit and receive
+ * configuration word registers are reserved.  Hold the PHY grant from
+ * block selection through restoration of the previous block.
+ */
+static int
+bge_571x_serdes_program(bge_t *bgep, boolean_t powerdown, boolean_t update)
+{
+	uint16_t block, ctrl, status, adv = 0;
+	int rc = DDI_FAILURE;
+
+	if (bge_mii_hold(bgep) != 0)
+		return (DDI_FAILURE);
+	if (bge_mii_get16_st(bgep, BGE_SERDES_BLOCK, &block) != 0 ||
+	    block == 0xffff)
+		goto out;
+	if (block != 0 && bge_mii_put16_st(bgep, BGE_SERDES_BLOCK, 0) != 0)
+		goto restore;
+	if (bge_mii_get16_st(bgep, MII_CONTROL, &ctrl) != 0 ||
+	    (ctrl & MII_CONTROL_RESET) != 0)
+		goto restore;
+
+	ctrl &= ~(MII_CONTROL_PWRDN | MII_CONTROL_RSAN);
+	if (powerdown) {
+		ctrl |= MII_CONTROL_PWRDN;
+	} else if (update) {
+		if (bge_mii_get16_st(bgep, BGE_1000X_STATUS1, &status) != 0 ||
+		    status == 0xffff)
+			goto restore;
+		ctrl &= ~(MII_CONTROL_LOOPBACK | MII_CONTROL_ANE |
+		    MII_CONTROL_1GB | MII_CONTROL_100MB | MII_CONTROL_FDUPLEX);
+		ctrl |= MII_CONTROL_1GB;
+		if (bgep->param_loop_mode != BGE_LOOP_NONE ||
+		    bgep->param_adv_1000fdx)
+			ctrl |= MII_CONTROL_FDUPLEX;
+		if (bgep->param_loop_mode == BGE_LOOP_INTERNAL_PHY)
+			ctrl |= MII_CONTROL_LOOPBACK;
+
+		if (bgep->param_loop_mode == BGE_LOOP_NONE &&
+		    bgep->param_adv_autoneg) {
+			/*
+			 * SGMII conveys in-band status.  Only 1000BASE-X
+			 * uses the Clause 37 duplex advertisement.
+			 */
+			if (status & BGE_1000X_SGMII) {
+				if (!bgep->param_adv_1000fdx)
+					goto restore;
+			} else {
+				if (bgep->param_adv_1000fdx)
+					adv |= BGE_1000X_FDX;
+				if (bgep->param_adv_1000hdx)
+					adv |= BGE_1000X_HDX;
+				if (bgep->param_adv_pause)
+					adv |= BGE_1000X_PAUSE;
+				if (bgep->param_adv_asym_pause)
+					adv |= BGE_1000X_ASYM;
+				if (bge_mii_put16_st(bgep, MII_AN_ADVERT,
+				    adv) != 0)
+					goto restore;
+			}
+			ctrl |= MII_CONTROL_ANE | MII_CONTROL_RSAN;
+		}
+	} else if (ctrl & MII_CONTROL_ANE) {
+		ctrl |= MII_CONTROL_RSAN;
+	}
+
+	if (bge_mii_put16_st(bgep, MII_CONTROL, ctrl) == 0)
+		rc = DDI_SUCCESS;
+restore:
+	if (block != 0 &&
+	    bge_mii_put16_st(bgep, BGE_SERDES_BLOCK, block) != 0)
+		rc = DDI_FAILURE;
+out:
+	bge_mii_release(bgep);
+	return (rc);
+}
+
+/*
  * Reinitialise the SerDes interface.  Note that it normally powers
  * up in the disabled state, so we need to explicitly activate it.
  */
@@ -1440,6 +1517,9 @@ bge_restart_serdes(bge_t *bgep, boolean_t powerdown)
 		macmode |= ETHERNET_MODE_PORTMODE_TBI;
 	}
 	bge_reg_put32(bgep, ETHERNET_MAC_MODE_REG, macmode);
+
+	if (BGE_571X_SERDES(bgep))
+		return (bge_571x_serdes_program(bgep, powerdown, B_FALSE));
 
 	/*
 	 * Ensure that loopback is OFF and comma detection is enabled.  Then
@@ -1560,8 +1640,10 @@ bge_update_serdes(bge_t *bgep)
 	 * We should have at least one gigabit technology capability
 	 * set; if not, we select a default of 1000Mb/s full-duplex
 	 */
-	if (!adv_1000fdx && !adv_1000hdx)
+	if (!adv_1000fdx && !adv_1000hdx) {
 		adv_1000fdx = B_TRUE;
+		bgep->param_adv_1000fdx = B_TRUE;
+	}
 
 	/*
 	 * Now transform the adv_* variables into the proper settings
@@ -1575,13 +1657,11 @@ bge_update_serdes(bge_t *bgep)
 
 	if (adv_1000fdx) {
 		advert |= AUTONEG_CODE_FULL_DUPLEX;
-		bgep->param_adv_1000fdx = adv_1000fdx;
 		bgep->param_link_duplex = LINK_DUPLEX_FULL;
 		bgep->param_link_speed = 1000;
 	}
 	if (adv_1000hdx) {
 		advert |= AUTONEG_CODE_HALF_DUPLEX;
-		bgep->param_adv_1000hdx = adv_1000hdx;
 		bgep->param_link_duplex = LINK_DUPLEX_HALF;
 		bgep->param_link_speed = 1000;
 	}
@@ -1596,6 +1676,15 @@ bge_update_serdes(bge_t *bgep)
 	 * time, so that we can say whether subsequent link state
 	 * changes can be attributed to our reprogramming the SerDes
 	 */
+	if (BGE_571X_SERDES(bgep)) {
+		if (bge_571x_serdes_program(bgep, B_FALSE, B_TRUE) !=
+		    DDI_SUCCESS)
+			return (DDI_FAILURE);
+		bgep->serdes_advert = advert;
+		bgep->serdes_lpadv = 0;
+		bgep->serdes_status = ~0U;
+		return (DDI_SUCCESS);
+	}
 	bgep->serdes_advert = advert;
 	(void) bge_restart_serdes(bgep, B_FALSE);
 	bge_reg_set32(bgep, SERDES_CONTROL_REG, serdes);
@@ -1647,6 +1736,64 @@ bge_autoneg_serdes(bge_t *bgep)
 	    bgep->serdes_advert));
 }
 
+/*
+ * PG102 section 13.5.40 reports the resolved port state.  The upper
+ * word is the partner page.  Its low bit distinguishes SGMII status
+ * from the duplex and pause capabilities of a 1000BASE-X partner.
+ */
+static boolean_t
+bge_571x_serdes_check(bge_t *bgep, boolean_t recheck)
+{
+	uint32_t emac, status;
+	uint16_t lp;
+	boolean_t up, full, an, fiber;
+
+	emac = bge_reg_get32(bgep, ETHERNET_MAC_STATUS_REG);
+	if (emac == ~0U)
+		goto retry;
+	if (emac & ETHERNET_STATUS_MI_COMPLETE)
+		emac |= ETHERNET_STATUS_SYNC_CHANGED |
+		    ETHERNET_STATUS_CFG_CHANGED;
+	bge_reg_put32(bgep, ETHERNET_MAC_STATUS_REG, emac);
+	status = bge_reg_get32(bgep, SGMII_STATUS_REG);
+	if (status == ~0U || !(status & MEDIA_SELECTION_MODE))
+		goto retry;
+	up = BIS(status, BGE_SGMII_LINK);
+	full = up && BIS(status, BGE_SGMII_FDX);
+	an = up && BIS(status, BGE_SGMII_AN_DONE);
+	if (!recheck && !bgep->phy_retry && status == bgep->serdes_status)
+		return (B_FALSE);
+
+	lp = an ? status >> 16 : 0;
+	fiber = an && !(lp & BGE_LP_SGMII);
+	bgep->serdes_status = status;
+	bgep->serdes_lpadv = (lp >> 8) | ((lp & 0xff) << 8);
+	bgep->param_lp_autoneg = an;
+	bgep->param_lp_1000fdx = fiber && BIS(lp, BGE_1000X_FDX);
+	bgep->param_lp_1000hdx = fiber && BIS(lp, BGE_1000X_HDX);
+	bgep->param_lp_pause = fiber && BIS(lp, BGE_1000X_PAUSE);
+	bgep->param_lp_asym_pause = fiber && BIS(lp, BGE_1000X_ASYM);
+	bgep->param_link_autoneg = an;
+	bgep->param_link_tx_pause = full && BIS(status, BGE_SGMII_TX_PAUSE);
+	bgep->param_link_rx_pause = full && BIS(status, BGE_SGMII_RX_PAUSE);
+	bgep->param_link_up = up;
+	if (!up) {
+		bgep->param_link_speed = 0;
+		bgep->param_link_duplex = LINK_DUPLEX_UNKNOWN;
+	} else {
+		bgep->param_link_speed = (status & BGE_SGMII_1000) ? 1000 :
+		    (status & BGE_SGMII_100) ? 100 : 10;
+		bgep->param_link_duplex = full ?
+		    LINK_DUPLEX_FULL : LINK_DUPLEX_HALF;
+	}
+	bgep->phy_retry = B_FALSE;
+	bgep->link_state = LINK_STATE_UNKNOWN;
+	return (B_TRUE);
+retry:
+	bgep->phy_retry = B_TRUE;
+	return (B_FALSE);
+}
+
 static boolean_t
 bge_check_serdes(bge_t *bgep, boolean_t recheck)
 {
@@ -1655,6 +1802,9 @@ bge_check_serdes(bge_t *bgep, boolean_t recheck)
 	uint32_t lpadv;
 	boolean_t linkup;
 	boolean_t linkup_old = bgep->param_link_up;
+
+	if (BGE_571X_SERDES(bgep))
+		return (bge_571x_serdes_check(bgep, recheck));
 
 	for (;;) {
 		/*
@@ -1844,11 +1994,12 @@ bge_check_serdes(bge_t *bgep, boolean_t recheck)
 	if (linkup) {
 		bgep->param_link_up = B_TRUE;
 		bgep->param_link_speed = 1000;
-		if (bgep->param_adv_1000fdx)
+		/* Forced loopback duplex is independent of advertisement. */
+		if (bgep->param_loop_mode != BGE_LOOP_NONE ||
+		    (bgep->param_adv_1000fdx &&
+		    (!bgep->param_lp_autoneg || bgep->param_lp_1000fdx)))
 			bgep->param_link_duplex = LINK_DUPLEX_FULL;
 		else
-			bgep->param_link_duplex = LINK_DUPLEX_HALF;
-		if (bgep->param_lp_autoneg && !bgep->param_lp_1000fdx)
 			bgep->param_link_duplex = LINK_DUPLEX_HALF;
 	} else {
 		bgep->param_link_up = B_FALSE;

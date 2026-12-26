@@ -1156,6 +1156,30 @@ extern "C" {
  */
 #define	SGMII_STATUS_REG	0x5B4
 #define	MEDIA_SELECTION_MODE	0x00000100
+#define	BGE_SGMII_TX_PAUSE	0x00000080
+#define	BGE_SGMII_RX_PAUSE	0x00000040
+#define	BGE_SGMII_100		0x00000010
+#define	BGE_SGMII_1000		0x00000008
+#define	BGE_SGMII_FDX		0x00000004
+#define	BGE_SGMII_LINK		0x00000002
+#define	BGE_SGMII_AN_DONE	0x00000001
+
+/* PG102 section 14.7, SerDes PHY block 0. */
+#define	BGE_SERDES_BLOCK	0x1f
+#define	BGE_1000X_STATUS1	0x14
+#define	BGE_1000X_SGMII		0x0001
+#define	BGE_LP_SGMII		0x0001
+#define	BGE_1000X_FDX		0x0020
+#define	BGE_1000X_HDX		0x0040
+#define	BGE_1000X_PAUSE		0x0080
+#define	BGE_1000X_ASYM		0x0100
+
+/* bge_phys_init() selects the SerDes MDIO address from the port strap. */
+#define	BGE_571X_SERDES(bgep)	\
+	((bgep)->phy_mii_addr >= 8 && \
+	((bgep)->chipid.device == DEVICE_ID_5718 || \
+	(bgep)->chipid.device == DEVICE_ID_5719 || \
+	(bgep)->chipid.device == DEVICE_ID_5720))
 
 /*
  * Statistic Registers (5705/5788/5721/5751/5752/5714/5715 only)

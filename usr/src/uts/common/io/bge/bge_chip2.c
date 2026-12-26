@@ -3682,7 +3682,11 @@ bge_sync_mac_modes(bge_t *bgep)
 	macmode &= ~ETHERNET_MODE_PORTMODE_MASK;
 	if ((bgep->chipid.flags & CHIP_FLAG_SERDES) &&
 	    (bgep->param_loop_mode != BGE_LOOP_INTERNAL_MAC)) {
-		if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
+		if (BGE_571X_SERDES(bgep) &&
+		    (bgep->param_link_speed == 10 ||
+		    bgep->param_link_speed == 100))
+			macmode |= ETHERNET_MODE_PORTMODE_MII;
+		else if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
 		    DEVICE_5725_SERIES_CHIPSETS(bgep) ||
 		    DEVICE_5714_SERIES_CHIPSETS(bgep) ||
 		    DEVICE_57765_SERIES_CHIPSETS(bgep))
