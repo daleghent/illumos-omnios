@@ -36,6 +36,7 @@
 #include <sys/mac_provider.h>
 #include <sys/mac.h>
 #include <sys/mac_flow.h>
+#include <sys/random.h>
 
 
 #ifndef STRINGIFY
@@ -287,6 +288,7 @@ bge_reinit_buff_ring(buff_ring_t *brp, uint32_t ring)
 		hw_rbd_p->len = (uint16_t)bufsize;
 		hw_rbd_p->opaque = srbdp->pbuf.token;
 		hw_rbd_p->flags |= ring_type_flag[ring];
+		srbdp->returned = B_FALSE;
 	}
 
 	DMA_SYNC(brp->desc, DDI_DMA_SYNC_FORDEV);
@@ -295,6 +297,7 @@ bge_reinit_buff_ring(buff_ring_t *brp, uint32_t ring)
 	 * Finally, reinitialise the ring control variables ...
 	 */
 	brp->rf_next = (nslots != 0) ? (nslots-1) : 0;
+	brp->rf_ret = 0;
 }
 
 /*
@@ -711,6 +714,7 @@ bge_m_setprop(void *barg, const char *pr_name, mac_prop_id_t pr_num,
 	bge_t *bgep = barg;
 	int err = 0;
 	uint32_t cur_mtu, new_mtu;
+	uint32_t rx_rings, tx_rings;
 	link_flowctrl_t fl;
 
 	mutex_enter(bgep->genlock);
@@ -810,10 +814,22 @@ reprogram:
 				break;
 			}
 			bgep->chipid.default_mtu = new_mtu;
+			/*
+			 * bge_chip_id_init() reloads the per-chip defaults,
+			 * including the ring counts.  Attach has already set
+			 * the receive ring count from the number of MSI-X
+			 * vectors (and applied any .conf overrides), so keep
+			 * those values; otherwise RSS silently collapses to
+			 * a single ring after any MTU change.
+			 */
+			rx_rings = bgep->chipid.rx_rings;
+			tx_rings = bgep->chipid.tx_rings;
 			if (bge_chip_id_init(bgep)) {
 				err = EINVAL;
 				break;
 			}
+			bgep->chipid.rx_rings = rx_rings;
+			bgep->chipid.tx_rings = tx_rings;
 			bgep->bge_dma_error = B_TRUE;
 			bgep->manual_reset = B_TRUE;
 			/*
@@ -1499,7 +1515,7 @@ bge_addmac(void *arg, const uint8_t * mac_addr)
 	 * this group cannot handle an additional MAC address and that MAC will
 	 * need to use software classification on the default group.
 	 */
-	if (rrp->mac_addr_rule != NULL) {
+	if (rrp->mac_addr_rule != NULL && !bgep->rss_enabled) {
 		mutex_exit(bgep->genlock);
 		return (ENOSPC);
 	}
@@ -1517,6 +1533,13 @@ bge_addmac(void *arg, const uint8_t * mac_addr)
 
 	if ((err = bge_unicst_set(bgep, mac_addr, slot)) != 0)
 		goto fail;
+
+	/*
+	 * With RSS the one group spreads every address it accepts over all
+	 * of its rings, and needs no rules.
+	 */
+	if (bgep->rss_enabled)
+		return (0);
 
 	/*
 	 * Allocate a bge_rule_info_t to keep track of which rule slots
@@ -1599,6 +1622,14 @@ bge_remmac(void *arg, const uint8_t *mac_addr)
 	if ((err = bge_unicst_set(bgep, zero_addr, slot)) != 0)
 		return (err);
 
+	if (bgep->rss_enabled) {
+		mutex_enter(bgep->genlock);
+		bgep->curr_addr[slot].set = B_FALSE;
+		bgep->unicst_addr_avail++;
+		mutex_exit(bgep->genlock);
+		return (0);
+	}
+
 	if (rinfop == NULL || ether_cmp(mac_addr, rrp->mac_addr_val) != 0)
 		return (EINVAL);
 
@@ -1634,6 +1665,14 @@ bge_flag_intr_enable(mac_intr_handle_t ih)
 
 	mutex_enter(bgep->genlock);
 	rrp->poll_flag = 0;
+
+	/*
+	 * Packets that came in while the ring was being polled have had
+	 * their interrupt already.  Have the ring's vector interrupt again
+	 * so that they are not left until the next packet arrives.
+	 */
+	if (rrp->vec != NULL && bgep->bge_chip_state == BGE_CHIP_RUNNING)
+		bge_vec_coalesce_now(bgep, rrp->vec);
 	mutex_exit(bgep->genlock);
 
 	return (0);
@@ -1679,10 +1718,21 @@ bge_fill_ring(void *arg, mac_ring_type_t rtype, const int rg_index,
 	switch (rtype) {
 	case MAC_RING_TYPE_RX: {
 		recv_ring_t *rx_ring;
-		ASSERT(rg_index >= 0 && rg_index < MIN(bgep->chipid.rx_rings,
-		    MAC_ADDRESS_REGS_MAX) && index == 0);
 
-		rx_ring = &bgep->recv[rg_index];
+		/*
+		 * With RSS there is one group holding every ring; otherwise
+		 * each group has one ring.
+		 */
+		if (bgep->rss_enabled) {
+			ASSERT(rg_index == 0 && index >= 0 &&
+			    index < bgep->chipid.rx_rings);
+			rx_ring = &bgep->recv[index];
+		} else {
+			ASSERT(rg_index >= 0 &&
+			    rg_index < MIN(bgep->chipid.rx_rings,
+			    MAC_ADDRESS_REGS_MAX) && index == 0);
+			rx_ring = &bgep->recv[rg_index];
+		}
 		rx_ring->ring_handle = rh;
 
 		infop->mri_driver = (mac_ring_driver_t)rx_ring;
@@ -1695,6 +1745,10 @@ bge_fill_ring(void *arg, mac_ring_type_t rtype, const int rg_index,
 		mintr->mi_handle = (mac_intr_handle_t)rx_ring;
 		mintr->mi_enable = bge_flag_intr_enable;
 		mintr->mi_disable = bge_flag_intr_disable;
+		if (rx_ring->vec != NULL) {
+			mintr->mi_ddi_handle =
+			    bgep->htable[rx_ring->vec->index];
+		}
 
 		break;
 	}
@@ -1731,7 +1785,8 @@ bge_fill_group(void *arg, mac_ring_type_t rtype, const int rg_index,
 		infop->mgi_stop = NULL;
 		infop->mgi_addmac = bge_addmac;
 		infop->mgi_remmac = bge_remmac;
-		infop->mgi_count = 1;
+		infop->mgi_count = bgep->rss_enabled ?
+		    bgep->chipid.rx_rings : 1;
 		break;
 	}
 	case MAC_RING_TYPE_TX:
@@ -1811,9 +1866,14 @@ bge_m_getcapab(void *arg, mac_capab_t cap, void *cap_data)
 			return (B_FALSE);
 
 		cap_rings->mr_group_type = MAC_GROUP_TYPE_STATIC;
-		cap_rings->mr_rnum =
-		cap_rings->mr_gnum =
-		    MIN(bgep->chipid.rx_rings, MAC_ADDRESS_REGS_MAX);
+		if (bgep->rss_enabled) {
+			cap_rings->mr_rnum = bgep->chipid.rx_rings;
+			cap_rings->mr_gnum = 1;
+		} else {
+			cap_rings->mr_gnum = MIN(bgep->chipid.rx_rings,
+			    MAC_ADDRESS_REGS_MAX);
+			cap_rings->mr_rnum = cap_rings->mr_gnum;
+		}
 		cap_rings->mr_rget = bge_fill_ring;
 		cap_rings->mr_gget = bge_fill_group;
 		break;
@@ -2340,6 +2400,7 @@ bge_init_recv_ring(bge_t *bgep, uint64_t ring)
 {
 	recv_ring_t *rrp;
 	bge_status_t *bsp;
+	bge_vec_t *bvp;
 	uint32_t nslots;
 
 	BGE_TRACE(("bge_init_recv_ring($%p, %d)",
@@ -2369,6 +2430,19 @@ bge_init_recv_ring(bge_t *bgep, uint64_t ring)
 	bsp = DMA_VPTR(bgep->status_block);
 	rrp->prod_index_p = RECV_INDEX_P(bsp, ring);
 	rrp->chip_mbx_reg = RECV_RING_CONS_INDEX_REG(ring);
+
+	/*
+	 * With RSS, return ring <n> belongs to MSI-X vector <n+1>, which
+	 * reports its producer index in its own status block.
+	 */
+	if (bgep->rss_enabled && ring < bgep->chipid.rx_rings) {
+		bvp = &bgep->vec[ring + 1];
+		bvp->rrp = rrp;
+		bvp->intr_mbx_reg = INTERRUPT_MBOX_REG(bvp->index);
+		rrp->vec = bvp;
+		rrp->prod_index_p = STATUS_VEC_RECV_INDEX_P(
+		    (bge_status_t *)DMA_VPTR(bvp->status), bvp->index);
+	}
 	mutex_init(rrp->rx_lock, NULL, MUTEX_DRIVER,
 	    DDI_INTR_PRI(bgep->intr_pri));
 }
@@ -2693,6 +2767,8 @@ bge_alloc_bufs(bge_t *bgep)
 	uint32_t ring;
 	uint32_t rx_rings = bgep->chipid.rx_rings;
 	uint32_t tx_rings = bgep->chipid.tx_rings;
+	dma_area_t pad;
+	uint_t vec;
 	int split;
 	int err;
 
@@ -2719,6 +2795,8 @@ bge_alloc_bufs(bge_t *bgep)
 	txdescsize += sizeof (bge_statistics_t);
 	txdescsize += sizeof (bge_status_t);
 	txdescsize += BGE_STATUS_PADDING;
+	txdescsize += BGE_RSS_RINGS_MAX * (sizeof (bge_status_t) +
+	    BGE_STATUS_PADDING);
 
 	/*
 	 * Enable PCI relaxed ordering only for RX/TX data buffers
@@ -3046,7 +3124,20 @@ bge_alloc_bufs(bge_t *bgep)
 	           area.cookie.dmac_laddress,
 	           area.cookie.dmac_size));
 
-	ASSERT(area.alength == BGE_STATUS_PADDING);
+	ASSERT(area.alength == BGE_STATUS_PADDING +
+	    BGE_RSS_RINGS_MAX * (sizeof (bge_status_t) + BGE_STATUS_PADDING));
+
+	/*
+	 * Status blocks for MSI-X vectors 1-4, each on its own 128-byte
+	 * boundary like the one above.
+	 */
+	bge_slice_chunk(&pad, &area, 1, BGE_STATUS_PADDING);
+	for (vec = 1; vec <= BGE_RSS_RINGS_MAX; vec++) {
+		bge_slice_chunk(&bgep->vec[vec].status, &area, 1,
+		    sizeof (bge_status_t) + BGE_STATUS_PADDING);
+		DMA_ZERO(bgep->vec[vec].status);
+	}
+	ASSERT(area.alength == 0);
 
 	DMA_ZERO(bgep->status_block);
 
@@ -3313,7 +3404,24 @@ bge_unattach(bge_t *bgep, uint_t asf_mode)
 		bge_fini_kstats(bgep);
 	if (bgep->progress & PROGRESS_PHY)
 		bge_phys_reset(bgep);
-	if (bgep->progress & PROGRESS_HWINT) {
+
+	/*
+	 * Take the interrupts down before the chip reset below.  With
+	 * MSI-X, disabling and freeing a vector writes the MSI-X table in
+	 * device memory, and the chip answers those writes with a completer
+	 * abort once it has been reset with bus mastering off: a fatal PCIe
+	 * error.
+	 */
+	if (bgep->progress & PROGRESS_INTR)
+		bge_intr_disable(bgep);
+	if (bgep->progress & PROGRESS_HWINT)
+		bge_rem_intrs(bgep);
+
+	/*
+	 * The interrupts are registered before the locks are initialised,
+	 * so an attach that fails in between has no lock to take here.
+	 */
+	if (bgep->progress & PROGRESS_LOCKS) {
 		mutex_enter(bgep->genlock);
 		if (bge_chip_reset(bgep, B_FALSE, asf_mode) != DDI_SUCCESS)
 			ddi_fm_service_impact(bgep->devinfo,
@@ -3334,12 +3442,9 @@ bge_unattach(bge_t *bgep, uint_t asf_mode)
 			    DDI_SERVICE_UNAFFECTED);
 		mutex_exit(bgep->genlock);
 	}
-	if (bgep->progress & PROGRESS_INTR) {
-		bge_intr_disable(bgep);
+	if (bgep->progress & PROGRESS_INTR)
 		bge_fini_rings(bgep);
-	}
-	if (bgep->progress & PROGRESS_HWINT) {
-		bge_rem_intrs(bgep);
+	if (bgep->progress & PROGRESS_LOCKS) {
 		rw_destroy(bgep->errlock);
 		mutex_destroy(bgep->softintrlock);
 		mutex_destroy(bgep->genlock);
@@ -3917,6 +4022,78 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 	if (bgep->ape_enabled)
 		bge_ape_lock_init(bgep);
 
+	/*
+	 * Register the interrupts before the rings are sized: with MSI-X
+	 * the number of vectors granted sets the number of RSS rings.
+	 */
+	if (ddi_intr_get_supported_types(devinfo, &intr_types) != DDI_SUCCESS) {
+		bge_error(bgep, "ddi_intr_get_supported_types failed\n");
+
+		goto attach_fail;
+	}
+
+	BGE_DEBUG(("%s: ddi_intr_get_supported_types() returned: %x",
+	    bgep->ifname, intr_types));
+
+	if ((intr_types & DDI_INTR_TYPE_MSIX) && bge_msix_enable &&
+	    (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
+	    DEVICE_5725_SERIES_CHIPSETS(bgep))) {
+		if (bge_add_intrs(bgep, DDI_INTR_TYPE_MSIX) != DDI_SUCCESS) {
+			bge_error(bgep, "MSI-X registration failed, "
+			    "trying MSI interrupt type\n");
+		} else {
+			bgep->intr_type = DDI_INTR_TYPE_MSIX;
+			bgep->progress |= PROGRESS_HWINT;
+			if (bgep->intr_cnt > 1) {
+				bgep->rss_enabled = B_TRUE;
+				bgep->chipid.rx_rings = bgep->intr_cnt - 1;
+				(void) random_get_pseudo_bytes(
+				    (uint8_t *)bgep->rss_key,
+				    sizeof (bgep->rss_key));
+			}
+			BGE_DEBUG(("%s: Using %d MSI-X interrupts",
+			    bgep->ifname, bgep->intr_cnt));
+		}
+	}
+
+	/*
+	 * Without RSS, the chips that can use it have one receive ring.
+	 */
+	if (!bgep->rss_enabled && !DEVICE_5704_SERIES_CHIPSETS(bgep))
+		bgep->chipid.rx_rings = BGE_RECV_RINGS_MAX_5705;
+
+	if (!(bgep->progress & PROGRESS_HWINT) &&
+	    (intr_types & DDI_INTR_TYPE_MSI) && bgep->chipid.msi_enabled) {
+		if (bge_add_intrs(bgep, DDI_INTR_TYPE_MSI) != DDI_SUCCESS) {
+			bge_error(bgep, "MSI registration failed, "
+			    "trying FIXED interrupt type\n");
+		} else {
+			BGE_DEBUG(("%s: Using MSI interrupt type",
+			    bgep->ifname));
+			bgep->intr_type = DDI_INTR_TYPE_MSI;
+			bgep->progress |= PROGRESS_HWINT;
+		}
+	}
+
+	if (!(bgep->progress & PROGRESS_HWINT) &&
+	    (intr_types & DDI_INTR_TYPE_FIXED)) {
+		if (bge_add_intrs(bgep, DDI_INTR_TYPE_FIXED) != DDI_SUCCESS) {
+			bge_error(bgep, "FIXED interrupt "
+			    "registration failed\n");
+			goto attach_fail;
+		}
+
+		BGE_DEBUG(("%s: Using FIXED interrupt type", bgep->ifname));
+
+		bgep->intr_type = DDI_INTR_TYPE_FIXED;
+		bgep->progress |= PROGRESS_HWINT;
+	}
+
+	if (!(bgep->progress & PROGRESS_HWINT)) {
+		bge_error(bgep, "No interrupts registered\n");
+		goto attach_fail;
+	}
+
 	err = bge_alloc_bufs(bgep);
 	if (err != DDI_SUCCESS) {
 		bge_problem(bgep, "DMA buffer allocation failed");
@@ -3961,47 +4138,6 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 	}
 	bgep->progress |= PROGRESS_FACTOTUM;
 
-	/* Get supported interrupt types */
-	if (ddi_intr_get_supported_types(devinfo, &intr_types) != DDI_SUCCESS) {
-		bge_error(bgep, "ddi_intr_get_supported_types failed\n");
-
-		goto attach_fail;
-	}
-
-	BGE_DEBUG(("%s: ddi_intr_get_supported_types() returned: %x",
-	    bgep->ifname, intr_types));
-
-	if ((intr_types & DDI_INTR_TYPE_MSI) && bgep->chipid.msi_enabled) {
-		if (bge_add_intrs(bgep, DDI_INTR_TYPE_MSI) != DDI_SUCCESS) {
-			bge_error(bgep, "MSI registration failed, "
-			    "trying FIXED interrupt type\n");
-		} else {
-			BGE_DEBUG(("%s: Using MSI interrupt type",
-			    bgep->ifname));
-			bgep->intr_type = DDI_INTR_TYPE_MSI;
-			bgep->progress |= PROGRESS_HWINT;
-		}
-	}
-
-	if (!(bgep->progress & PROGRESS_HWINT) &&
-	    (intr_types & DDI_INTR_TYPE_FIXED)) {
-		if (bge_add_intrs(bgep, DDI_INTR_TYPE_FIXED) != DDI_SUCCESS) {
-			bge_error(bgep, "FIXED interrupt "
-			    "registration failed\n");
-			goto attach_fail;
-		}
-
-		BGE_DEBUG(("%s: Using FIXED interrupt type", bgep->ifname));
-
-		bgep->intr_type = DDI_INTR_TYPE_FIXED;
-		bgep->progress |= PROGRESS_HWINT;
-	}
-
-	if (!(bgep->progress & PROGRESS_HWINT)) {
-		bge_error(bgep, "No interrupts registered\n");
-		goto attach_fail;
-	}
-
 	/*
 	 * Note that interrupts are not enabled yet as
 	 * mutex locks are not initialized. Initialize mutex locks.
@@ -4012,6 +4148,7 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 	    DDI_INTR_PRI(bgep->intr_pri));
 	rw_init(bgep->errlock, NULL, RW_DRIVER,
 	    DDI_INTR_PRI(bgep->intr_pri));
+	bgep->progress |= PROGRESS_LOCKS;
 
 	/*
 	 * Initialize rings.
@@ -4021,7 +4158,10 @@ bge_attach(dev_info_t *devinfo, ddi_attach_cmd_t cmd)
 	/*
 	 * Now that mutex locks are initialized, enable interrupts.
 	 */
-	bge_intr_enable(bgep);
+	if (bge_intr_enable(bgep) != DDI_SUCCESS) {
+		bge_fini_rings(bgep);
+		goto attach_fail;
+	}
 	bgep->progress |= PROGRESS_INTR;
 
 	/*
@@ -4370,7 +4510,9 @@ _fini(void)
 /*
  * bge_add_intrs:
  *
- * Register FIXED or MSI interrupts.
+ * Register FIXED, MSI or MSI-X interrupts.  With MSI-X, vector 0 takes
+ * link and error events and the work of the rings it still owns, and
+ * each further vector services one RSS return ring.
  */
 static int
 bge_add_intrs(bge_t *bgep, int	intr_type)
@@ -4411,6 +4553,10 @@ bge_add_intrs(bge_t *bgep, int	intr_type)
 	if (intr_type == DDI_INTR_TYPE_MSI) {
 		count = 1;
 		flag = DDI_INTR_ALLOC_STRICT;
+	} else if (intr_type == DDI_INTR_TYPE_MSIX) {
+		count = MIN(count, avail);
+		count = MIN(count, 1 + bgep->chipid.rx_rings);
+		flag = DDI_INTR_ALLOC_NORMAL;
 	} else {
 		flag = DDI_INTR_ALLOC_NORMAL;
 	}
@@ -4418,6 +4564,7 @@ bge_add_intrs(bge_t *bgep, int	intr_type)
 	/* Allocate an array of interrupt handles */
 	intr_size = count * sizeof (ddi_intr_handle_t);
 	bgep->htable = kmem_alloc(intr_size, KM_SLEEP);
+	bgep->htable_size = intr_size;
 
 	/* Call ddi_intr_alloc() */
 	ret = ddi_intr_alloc(dip, bgep->htable, intr_type, 0,
@@ -4455,12 +4602,22 @@ bge_add_intrs(bge_t *bgep, int	intr_type)
 
 	/* Call ddi_intr_add_handler() */
 	for (i = 0; i < actual; i++) {
-		if ((ret = ddi_intr_add_handler(bgep->htable[i], bge_intr,
-		    (caddr_t)bgep, (caddr_t)(uintptr_t)i)) != DDI_SUCCESS) {
+		if (i == 0) {
+			ret = ddi_intr_add_handler(bgep->htable[i], bge_intr,
+			    (caddr_t)bgep, (caddr_t)(uintptr_t)i);
+		} else {
+			bgep->vec[i].bgep = bgep;
+			bgep->vec[i].index = i;
+			ret = ddi_intr_add_handler(bgep->htable[i],
+			    bge_intr_vec, (caddr_t)&bgep->vec[i], NULL);
+		}
+		if (ret != DDI_SUCCESS) {
 			bge_error(bgep, "ddi_intr_add_handler() "
 			    "failed %d\n", ret);
 
 			/* Free already allocated intr */
+			while (i-- > 0)
+				(void) ddi_intr_remove_handler(bgep->htable[i]);
 			for (i = 0; i < actual; i++) {
 				(void) ddi_intr_free(bgep->htable[i]);
 			}
@@ -4504,24 +4661,51 @@ bge_rem_intrs(bge_t *bgep)
 		(void) ddi_intr_free(bgep->htable[i]);
 	}
 
-	kmem_free(bgep->htable, bgep->intr_cnt * sizeof (ddi_intr_handle_t));
+	/*
+	 * The table was sized for the interrupts asked for, which can be
+	 * more than the number granted (intr_cnt).
+	 */
+	kmem_free(bgep->htable, bgep->htable_size);
+	bgep->htable = NULL;
+	bgep->htable_size = 0;
 }
 
 
-void
+/*
+ * Enable all the interrupts.  Either all of them end up enabled and
+ * DDI_SUCCESS is returned, or none, and DDI_FAILURE is: with RSS a single
+ * vector left disabled would leave part of the receive traffic unserviced.
+ */
+int
 bge_intr_enable(bge_t *bgep)
 {
 	int i;
+	int ret;
 
 	if (bgep->intr_cap & DDI_INTR_FLAG_BLOCK) {
 		/* Call ddi_intr_block_enable() for MSI interrupts */
-		(void) ddi_intr_block_enable(bgep->htable, bgep->intr_cnt);
+		ret = ddi_intr_block_enable(bgep->htable, bgep->intr_cnt);
+		if (ret != DDI_SUCCESS) {
+			bge_error(bgep, "ddi_intr_block_enable() failed %d",
+			    ret);
+			return (DDI_FAILURE);
+		}
 	} else {
 		/* Call ddi_intr_enable for MSI or FIXED interrupts */
 		for (i = 0; i < bgep->intr_cnt; i++) {
-			(void) ddi_intr_enable(bgep->htable[i]);
+			ret = ddi_intr_enable(bgep->htable[i]);
+			if (ret != DDI_SUCCESS) {
+				bge_error(bgep, "ddi_intr_enable(%d) "
+				    "failed %d", i, ret);
+				while (i-- > 0)
+					(void) ddi_intr_disable(
+					    bgep->htable[i]);
+				return (DDI_FAILURE);
+			}
 		}
 	}
+
+	return (DDI_SUCCESS);
 }
 
 

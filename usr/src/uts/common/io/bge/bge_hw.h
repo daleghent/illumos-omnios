@@ -691,6 +691,13 @@ extern "C" {
  * (RECEIVE_MAC_MODE_REG, 0x0468)
  */
 #define	RECEIVE_MODE_IPV4_FRAG_FIX	0x02000000
+#define	RECEIVE_MODE_IPV6_ENABLE	0x01000000	/* parse IPv6 (RSS)	*/
+#define	RECEIVE_MODE_RSS_ENABLE		0x00800000	/* 5717+	*/
+#define	RECEIVE_MODE_RSS_ITBL_BITS_7	0x00700000	/* 128 entries	*/
+#define	RECEIVE_MODE_RSS_TCP_IPV6	0x00080000
+#define	RECEIVE_MODE_RSS_IPV6		0x00040000
+#define	RECEIVE_MODE_RSS_TCP_IPV4	0x00020000
+#define	RECEIVE_MODE_RSS_IPV4		0x00010000
 #define	RECEIVE_MODE_KEEP_VLAN_TAG	0x00000400
 #define	RECEIVE_MODE_NO_CRC_CHECK	0x00000200
 #define	RECEIVE_MODE_PROMISCUOUS	0x00000100
@@ -734,6 +741,7 @@ extern "C" {
 #define	COALESCE_32_BYTE_STATUS		0x00000100
 #define	COALESCE_64_BYTE_STATUS		0x00000080
 #define	COALESCE_NOW			0x00000008
+#define	COALESCE_VEC_NOW(v)		(0x00002000 << ((v) - 1)) /* 1-4 */
 
 /*
  * Memory Arbiter Mode Register
@@ -817,6 +825,21 @@ extern "C" {
 #define	RECV_RING_CONS_INDEX_REG(ring)	(0x0280+8*(ring))
 #define	SEND_RING_HOST_INDEX_REG(ring)	(0x0300+8*(ring))
 #define	SEND_RING_NIC_INDEX_REG(ring)	(0x0380+8*(ring))
+
+/*
+ * With TSS the 5719 and 5720 pack the producer indexes of send rings
+ * 0-3 into the first two mailboxes, one 32-bit word per ring.
+ */
+#define	SEND_RING_HOST_INDEX_REG_TSS(ring)	(0x0300+4*(ring))
+
+/*
+ * RSS indirection table (128 four-bit entries, eight per register)
+ * and hash key (40 bytes), 5717 and later.
+ */
+#define	RSS_INDIR_TABLE_REG(n)		(0x0630 + 4*(n))
+#define	RSS_INDIR_TABLE_SIZE		128
+#define	RSS_HASH_KEY_REG(n)		(0x0670 + 4*(n))
+#define	RSS_HASH_KEY_WORDS		10
 
 /*
  * Ethernet MAC Mode Register
@@ -1318,6 +1341,20 @@ extern "C" {
 #define	STATUS_BLOCK_BASE_ADDR_REG	0x3c44
 #define	FLOW_ATTN_REG			0x3c48
 
+/*
+ * MSI-X vectors 1-4 of the 5717 and 5725 families each have their own
+ * status block and host coalescing parameters (vector 0 uses the
+ * registers above).
+ */
+#define	STATUS_BLOCK_HOST_ADDR_VEC_REG(v)	(0x3d00 + 8*((v) - 1))
+#define	COALESCE_VEC_REG(v)		(0x3d80 + 0x18*((v) - 1))
+#define	RCV_COALESCE_TICKS_VEC_REG(v)	(COALESCE_VEC_REG(v) + 0x00)
+#define	SEND_COALESCE_TICKS_VEC_REG(v)	(COALESCE_VEC_REG(v) + 0x04)
+#define	RCV_COALESCE_MAX_BD_VEC_REG(v)	(COALESCE_VEC_REG(v) + 0x08)
+#define	SEND_COALESCE_MAX_BD_VEC_REG(v)	(COALESCE_VEC_REG(v) + 0x0c)
+#define	RCV_COALESCE_INT_BD_VEC_REG(v)	(COALESCE_VEC_REG(v) + 0x10)
+#define	SEND_COALESCE_INT_BD_VEC_REG(v)	(COALESCE_VEC_REG(v) + 0x14)
+
 #define	NIC_JUMBO_RECV_INDEX_REG	0x3c50
 #define	NIC_STD_RECV_INDEX_REG		0x3c54
 #define	NIC_MINI_RECV_INDEX_REG		0x3c58
@@ -1415,6 +1452,8 @@ extern "C" {
 #define	MSI_MODE_REG			0x6000
 #define	MSI_PRI_HIGHEST			0xc0000000
 #define	MSI_MSI_ENABLE			0x00000002
+#define	MSI_ONE_SHOT_DISABLE		0x00000020
+#define	MSI_MULTIVEC_ENABLE		0x00000080	/* MSI-X, 5717+	*/
 #define	MSI_ERROR_ATTENTION		0x0000001c
 
 #define	MSI_STATUS_REG			0x6004
@@ -2060,15 +2099,30 @@ typedef struct {
 #define	STATUS_STD_BUFF_CONS_INDEX	0
 #define	STATUS_JUMBO_BUFF_CONS_INDEX	1
 #define	STATUS_MINI_BUFF_CONS_INDEX	3
+#define	STATUS_UNUSED_BUFF_CONS_INDEX	2
 #define	SEND_INDEX_P(bsp, ring)	(&(bsp)->index[(ring)^0].send_cons_index)
 #define	RECV_INDEX_P(bsp, ring)	(&(bsp)->index[(ring)^0].recv_prod_index)
 #else
 #define	STATUS_STD_BUFF_CONS_INDEX	3
 #define	STATUS_JUMBO_BUFF_CONS_INDEX	2
 #define	STATUS_MINI_BUFF_CONS_INDEX	0
+#define	STATUS_UNUSED_BUFF_CONS_INDEX	1
 #define	SEND_INDEX_P(bsp, ring)	(&(bsp)->index[(ring)^1].send_cons_index)
 #define	RECV_INDEX_P(bsp, ring)	(&(bsp)->index[(ring)^1].recv_prod_index)
 #endif	/* _BIG_ENDIAN */
+
+/*
+ * The status block of MSI-X vector v (1-4) reports the producer index of
+ * receive return ring v-1 in a different field for each vector, and the
+ * consumer index of its send ring (with TSS) in send_cons_index of
+ * index[0].
+ */
+#define	STATUS_VEC_RECV_INDEX_P(bsp, v)					\
+	((v) == 1 ? RECV_INDEX_P(bsp, 0) :				\
+	(v) == 2 ? &(bsp)->buff_cons_index[STATUS_JUMBO_BUFF_CONS_INDEX] :\
+	(v) == 3 ? &(bsp)->buff_cons_index[STATUS_UNUSED_BUFF_CONS_INDEX] :\
+	&(bsp)->buff_cons_index[STATUS_MINI_BUFF_CONS_INDEX])
+#define	STATUS_VEC_SEND_INDEX_P(bsp)	SEND_INDEX_P(bsp, 0)
 
 /*
  * Bits in the <flags_n_tag> word

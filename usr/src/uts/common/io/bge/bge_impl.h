@@ -229,7 +229,13 @@ extern int secpolicy_net_config(const cred_t *, boolean_t);
  */
 
 #define	BGE_SEND_RINGS_DEFAULT		1
-#define	BGE_RECV_RINGS_DEFAULT		1
+
+/*
+ * With MSI-X the 5717 and 5725 families spread received packets over up
+ * to four return rings (RSS), one per MSI-X vector after vector 0.
+ */
+#define	BGE_RSS_RINGS_MAX		4
+#define	BGE_INTR_VECS_MAX		(BGE_RSS_RINGS_MAX + 1)
 
 #define	BGE_SEND_BUFF_SIZE_DEFAULT	1536
 #define	BGE_SEND_BUFF_SIZE_JUMBO	9022
@@ -383,6 +389,7 @@ typedef struct bge_queue {
 typedef struct sw_rbd {
 	dma_area_t		pbuf;		/* (const) related	*/
 						/* buffer area		*/
+	boolean_t		returned;	/* copied out; refill	*/
 } sw_rbd_t;					/* 0x50 (80) bytes	*/
 
 /*
@@ -414,6 +421,8 @@ typedef struct buff_ring {
 	kmutex_t		rf_lock[1];	/* serialize refill	*/
 	uint64_t		rf_next;	/* next slot to refill	*/
 						/* ("producer index")	*/
+	uint64_t		rf_ret;		/* oldest slot not yet	*/
+						/* returned in order	*/
 
 	sw_rbd_t		*sw_rbds;	/* software descriptors	*/
 	void			*spare[4];	/* padding		*/
@@ -460,6 +469,8 @@ typedef struct recv_ring {
 	mac_ring_handle_t	ring_handle;
 	mac_group_handle_t	ring_group_handle;
 	uint64_t		ring_gen_num;
+	struct bge_vec		*vec;		/* MSI-X vector, or NULL */
+						/* for vector 0		*/
 	bge_rule_info_t		*mac_addr_rule;
 	uint8_t			mac_addr_val[ETHERADDRL];
 	int			poll_flag;	/* Polling flag		*/
@@ -468,6 +479,24 @@ typedef struct recv_ring {
 	uint64_t		rx_pkts;	/* Received Packets Count */
 	uint64_t		rx_bytes;	/* Received Bytes Count */
 } recv_ring_t;
+
+/*
+ * An MSI-X vector after vector 0.  Each one has its own status block,
+ * interrupt mailbox and coalescing parameters, and services one receive
+ * return ring.
+ */
+typedef struct bge_vec {
+	struct bge		*bgep;		/* (const) containing	*/
+	uint_t			index;		/* (const) 1-4		*/
+	dma_area_t		status;		/* (const) status block	*/
+	bge_regno_t		intr_mbx_reg;	/* (const) mailbox	*/
+	recv_ring_t		*rrp;		/* (const) its RX ring	*/
+	uint64_t		intrs;		/* interrupts taken	*/
+	uint64_t		intr_mbox;	/* last mailbox enable	*/
+	uint64_t		chk_intrs;	/* intrs at last check	*/
+	uint_t			chk_stuck;	/* # of stuck checks	*/
+	uint64_t		missed;		/* # of intr re-enables	*/
+} bge_vec_t;
 
 
 /*
@@ -772,10 +801,14 @@ typedef struct bge {
 	ddi_softintr_t		drain_id;	/* reschedule callback	*/
 
 	ddi_intr_handle_t	*htable;	/* For array of interrupts */
+	size_t			htable_size;	/* size of htable in bytes	*/
 	int			intr_type;	/* What type of interrupt */
 	int			intr_cnt;	/* # of intrs count returned */
 	uint_t			intr_pri;	/* Interrupt priority	*/
 	int			intr_cap;	/* Interrupt capabilities */
+	bge_vec_t		vec[BGE_INTR_VECS_MAX];	/* [0] unused	*/
+	boolean_t		rss_enabled;	/* RSS over MSI-X vectors */
+	uint32_t		rss_key[RSS_HASH_KEY_WORDS];
 	uint32_t		progress;	/* attach tracking	*/
 	uint32_t		debug;		/* per-instance debug	*/
 	chip_id_t		chipid;
@@ -1025,9 +1058,9 @@ typedef struct bge {
 #define	PROGRESS_RESCHED	0x0010	/* resched softint registered	*/
 #define	PROGRESS_FACTOTUM	0x0020	/* factotum softint registered	*/
 #define	PROGRESS_HWINT		0x0040	/* h/w interrupt registered	*/
-					/* and mutexen initialised	*/
 #define	PROGRESS_INTR		0x0080	/* Intrs enabled		*/
 #define	PROGRESS_PHY		0x0100	/* PHY initialised		*/
+#define	PROGRESS_LOCKS		0x0200	/* mutexen initialised		*/
 #define	PROGRESS_NDD		0x1000	/* NDD parameters set up	*/
 #define	PROGRESS_KSTATS		0x2000	/* kstats created		*/
 #define	PROGRESS_READY		0x8000	/* ready for work		*/
@@ -1241,12 +1274,16 @@ int bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode);
 int bge_chip_sync(bge_t *bgep, boolean_t asf_keeplive);
 void bge_chip_blank(void *arg, time_t ticks, uint_t count, int flag);
 extern mblk_t *bge_poll_ring(void *, int);
+mblk_t *bge_receive_ring(bge_t *bgep, recv_ring_t *rrp);
 uint_t bge_chip_factotum(caddr_t arg);
 void bge_chip_cyclic(void *arg);
 void bge_chip_led_update(bge_t *bgep);
 enum ioc_reply bge_chip_ioctl(bge_t *bgep, queue_t *wq, mblk_t *mp,
 	struct iocblk *iocp);
 uint_t bge_intr(caddr_t arg1, caddr_t arg2);
+uint_t bge_intr_vec(caddr_t arg1, caddr_t arg2);
+uint32_t bge_chip_rss_mode(bge_t *bgep);
+void bge_vec_coalesce_now(bge_t *bgep, bge_vec_t *bvp);
 void bge_sync_mac_modes(bge_t *);
 extern uint32_t bge_rx_ticks_norm;
 extern uint32_t bge_tx_ticks_norm;
@@ -1254,6 +1291,7 @@ extern uint32_t bge_rx_count_norm;
 extern uint32_t bge_tx_count_norm;
 extern boolean_t bge_relaxed_ordering;
 extern boolean_t bge_lso_enable;
+extern boolean_t bge_msix_enable;
 
 void   bge_chip_msi_trig(bge_t *bgep);
 
@@ -1288,7 +1326,7 @@ bge_queue_item_t *bge_alloc_txbuf_array(bge_t *bgep, send_ring_t *srp);
 void bge_free_txbuf_arrays(send_ring_t *srp);
 int bge_alloc_bufs(bge_t *bgep);
 void bge_free_bufs(bge_t *bgep);
-void bge_intr_enable(bge_t *bgep);
+int bge_intr_enable(bge_t *bgep);
 void bge_intr_disable(bge_t *bgep);
 int bge_reprogram(bge_t *);
 

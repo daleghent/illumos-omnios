@@ -52,17 +52,39 @@ static void bge_refill(bge_t *bgep, buff_ring_t *brp, sw_rbd_t *srbdp);
  *	If the driver supports multiple buffer rings, but only one
  *	return ring, the same still applies (to each buffer ring
  *	separately).
+ *
+ *	With multiple return rings, RSS or rule steering can deliver
+ *	completions out of order even for a single producer ring.
+ *	A slot can only go back once every older slot has been copied, so
+ *	each returned buffer is marked, and the producer index advances
+ *	over the run of marked slots at <rf_ret>, under <rf_lock>.
  */
 static void
 bge_refill(bge_t *bgep, buff_ring_t *brp, sw_rbd_t *srbdp)
 {
 	uint64_t slot;
+	uint64_t nslots = brp->desc.nslots;
+	boolean_t post = B_FALSE;
 
-	_NOTE(ARGUNUSED(srbdp))
+	if (bgep->chipid.rx_rings == 1) {
+		slot = brp->rf_next;
+		brp->rf_next = NEXT(slot, nslots);
+		bge_mbx_put(bgep, brp->chip_mbx_reg, slot);
+		return;
+	}
 
-	slot = brp->rf_next;
-	brp->rf_next = NEXT(slot, brp->desc.nslots);
-	bge_mbx_put(bgep, brp->chip_mbx_reg, slot);
+	mutex_enter(brp->rf_lock);
+	srbdp->returned = B_TRUE;
+	while (brp->sw_rbds[brp->rf_ret].returned) {
+		brp->sw_rbds[brp->rf_ret].returned = B_FALSE;
+		brp->rf_ret = NEXT(brp->rf_ret, nslots);
+		slot = brp->rf_next;
+		brp->rf_next = NEXT(slot, nslots);
+		post = B_TRUE;
+	}
+	if (post)
+		bge_mbx_put(bgep, brp->chip_mbx_reg, slot);
+	mutex_exit(brp->rf_lock);
 }
 
 static mblk_t *bge_receive_packet(bge_t *bgep, bge_rbd_t *hw_rbd_p,
@@ -273,9 +295,9 @@ error:
  * This function must advance (rrp->rx_next) and write it back to
  * the chip to indicate the packets it has accepted from the ring.
  */
-static mblk_t *bge_receive_ring(bge_t *bgep, recv_ring_t *rrp);
+mblk_t *bge_receive_ring(bge_t *bgep, recv_ring_t *rrp);
 
-static mblk_t *
+mblk_t *
 bge_receive_ring(bge_t *bgep, recv_ring_t *rrp)
 {
 	bge_rbd_t *hw_rbd_p;
@@ -355,6 +377,12 @@ bge_poll_ring(void *arg, int bytes_to_pickup)
 	size_t sz = 0;
 
 	mutex_enter(rrp->rx_lock);
+
+	/*
+	 * An RSS ring's producer index is in its vector's status block.
+	 */
+	if (rrp->vec != NULL)
+		DMA_SYNC(rrp->vec->status, DDI_DMA_SYNC_FORKERNEL);
 
 	/*
 	 * Sync (all) the receive ring descriptors

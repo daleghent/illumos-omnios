@@ -31,6 +31,7 @@
  * Copyright 2026 RackTop Systems, Inc.
  */
 
+#include <sys/cpuvar.h>
 #include "bge_impl.h"
 
 #define	PIO_ADDR(bgep, offset)	((void *)((caddr_t)(bgep)->io_regs+(offset)))
@@ -63,6 +64,14 @@ boolean_t bge_relaxed_ordering = B_TRUE;
  * B_FALSE in /etc/system to have the stack segment instead.
  */
 boolean_t bge_lso_enable = B_TRUE;
+
+/*
+ * MSI-X tunable, read at attach.  The 5717 and 5725 families use MSI-X,
+ * with one vector for link and error events and one for each RSS receive
+ * ring (see bge_chip_rx_rings()).  Set it to B_FALSE in /etc/system to
+ * use a single MSI and one receive ring instead.
+ */
+boolean_t bge_msix_enable = B_TRUE;
 
 /*
  * Patchable globals:
@@ -2563,6 +2572,35 @@ bge_init_recv_rule(bge_t *bgep)
 }
 
 /*
+ * Choose the number of receive rings for this chip.  <rings> is the value
+ * of the bge-rx-rings property, or 0 if it is not set.
+ *
+ * The 5717 and 5725 families spread flows over their rings by RSS, one
+ * ring per MSI-X vector, so there is no use for more rings than CPUs.
+ * This uses max_ncpus because the other CPUs may not have started yet.
+ * On the 5701 to 5704 each ring takes the traffic of one unicast address,
+ * so there is no use for more rings than address registers.  All other
+ * chips have one ring.
+ */
+static uint32_t
+bge_chip_rx_rings(bge_t *bgep, uint32_t rings)
+{
+	uint32_t max, dflt;
+
+	if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
+	    DEVICE_5725_SERIES_CHIPSETS(bgep)) {
+		max = BGE_RSS_RINGS_MAX;
+		dflt = MIN(max, max_ncpus);
+	} else if (DEVICE_5704_SERIES_CHIPSETS(bgep)) {
+		max = dflt = MAC_ADDRESS_REGS_MAX;
+	} else {
+		max = dflt = BGE_RECV_RINGS_MAX_5705;
+	}
+
+	return (rings == 0 ? dflt : MIN(rings, max));
+}
+
+/*
  * Using the values captured by bge_chip_cfg_init(), and additional probes
  * as required, characterise the chip fully: determine the label by which
  * to refer to this chip, the correct settings for various registers, and
@@ -2614,8 +2652,7 @@ bge_chip_id_init(bge_t *bgep)
 	cidp->tx_count_norm = bge_tx_count_norm;
 	cidp->mask_pci_int = MHCR_MASK_PCI_INT_OUTPUT;
 
-	if (cidp->rx_rings == 0 || cidp->rx_rings > BGE_RECV_RINGS_MAX)
-		cidp->rx_rings = BGE_RECV_RINGS_DEFAULT;
+	cidp->rx_rings = bge_chip_rx_rings(bgep, cidp->rx_rings);
 	if (cidp->tx_rings == 0 || cidp->tx_rings > BGE_SEND_RINGS_MAX)
 		cidp->tx_rings = BGE_SEND_RINGS_DEFAULT;
 
@@ -2714,7 +2751,6 @@ bge_chip_id_init(bge_t *bgep)
 		} else {
 			cidp->bge_mlcr_default = MLCR_DEFAULT_5717;
 		}
-		cidp->rx_rings = BGE_RECV_RINGS_MAX_5705;
 		cidp->tx_rings = BGE_SEND_RINGS_MAX_5705;
 		cidp->statistic_type = BGE_STAT_REG;
 		dev_ok = B_TRUE;
@@ -3709,11 +3745,12 @@ bge_chip_sync(bge_t *bgep, boolean_t asf_keeplive)
 			retval = DDI_FAILURE;
 		if (!bgep->asf_enabled) {
 			if (!bge_chip_enable_engine(bgep,
-			    RECEIVE_MAC_MODE_REG, RECEIVE_MODE_KEEP_VLAN_TAG))
+			    RECEIVE_MAC_MODE_REG, RECEIVE_MODE_KEEP_VLAN_TAG |
+			    bge_chip_rss_mode(bgep)))
 				retval = DDI_FAILURE;
 		} else {
 			if (!bge_chip_enable_engine(bgep,
-			    RECEIVE_MAC_MODE_REG, 0))
+			    RECEIVE_MAC_MODE_REG, bge_chip_rss_mode(bgep)))
 				retval = DDI_FAILURE;
 		}
 	}
@@ -4338,6 +4375,12 @@ bge_chip_reset(bge_t *bgep, boolean_t enable_dma, uint_t asf_mode)
 	if (bgep->intr_type == DDI_INTR_TYPE_MSI)
 		bge_reg_set32(bgep, MSI_MODE_REG,
 		    MSI_PRI_HIGHEST|MSI_MSI_ENABLE|MSI_ERROR_ATTENTION);
+	if (bgep->intr_type == DDI_INTR_TYPE_MSIX) {
+		bge_reg_set32(bgep, MSI_MODE_REG,
+		    MSI_PRI_HIGHEST | MSI_MSI_ENABLE | MSI_ERROR_ATTENTION |
+		    MSI_ONE_SHOT_DISABLE |
+		    (bgep->intr_cnt > 1 ? MSI_MULTIVEC_ENABLE : 0));
+	}
 
 	/*
 	 * On the first time through, save the factory-set MAC address
@@ -4440,14 +4483,83 @@ bge_stats_tx_pkts(bge_t *bgep)
 void
 bge_chip_coalesce_update(bge_t *bgep)
 {
+	boolean_t active;
+	uint_t vec;
+
 	bge_reg_put32(bgep, SEND_COALESCE_MAX_BD_REG,
 	    bgep->chipid.tx_count_norm);
 	bge_reg_put32(bgep, SEND_COALESCE_TICKS_REG,
 	    bgep->chipid.tx_ticks_norm);
-	bge_reg_put32(bgep, RCV_COALESCE_MAX_BD_REG,
-	    bgep->chipid.rx_count_norm);
-	bge_reg_put32(bgep, RCV_COALESCE_TICKS_REG,
-	    bgep->chipid.rx_ticks_norm);
+
+	if (!bgep->rss_enabled) {
+		bge_reg_put32(bgep, RCV_COALESCE_MAX_BD_REG,
+		    bgep->chipid.rx_count_norm);
+		bge_reg_put32(bgep, RCV_COALESCE_TICKS_REG,
+		    bgep->chipid.rx_ticks_norm);
+		return;
+	}
+
+	/*
+	 * With RSS no receive work is left on vector 0: zero its receive
+	 * parameters and give each ring's vector the usual ones.
+	 */
+	bge_reg_put32(bgep, RCV_COALESCE_MAX_BD_REG, 0);
+	bge_reg_put32(bgep, RCV_COALESCE_TICKS_REG, 0);
+	bge_reg_put32(bgep, RCV_COALESCE_INT_BD_REG, 0);
+	for (vec = 1; vec <= BGE_RSS_RINGS_MAX; vec++) {
+		active = (vec < bgep->intr_cnt);
+		bge_reg_put32(bgep, RCV_COALESCE_TICKS_VEC_REG(vec),
+		    active ? bgep->chipid.rx_ticks_norm : 0);
+		bge_reg_put32(bgep, RCV_COALESCE_MAX_BD_VEC_REG(vec),
+		    active ? bgep->chipid.rx_count_norm : 0);
+		bge_reg_put32(bgep, RCV_COALESCE_INT_BD_VEC_REG(vec), 0);
+		bge_reg_put32(bgep, SEND_COALESCE_TICKS_VEC_REG(vec), 0);
+		bge_reg_put32(bgep, SEND_COALESCE_MAX_BD_VEC_REG(vec), 0);
+		bge_reg_put32(bgep, SEND_COALESCE_INT_BD_VEC_REG(vec), 0);
+	}
+}
+
+/*
+ * RSS mode bits for the Receive MAC Mode register: hash IPv4 and IPv6
+ * addresses, and TCP ports too, into a 128-entry indirection table.
+ * The chip hashes IPv6 only if it is also told to parse IPv6 headers.
+ * Without RECEIVE_MODE_IPV6_ENABLE every IPv6 flow lands on ring 0
+ * (seen on the BCM5719).
+ */
+uint32_t
+bge_chip_rss_mode(bge_t *bgep)
+{
+	if (!bgep->rss_enabled)
+		return (0);
+	return (RECEIVE_MODE_RSS_ENABLE | RECEIVE_MODE_RSS_ITBL_BITS_7 |
+	    RECEIVE_MODE_IPV6_ENABLE |
+	    RECEIVE_MODE_RSS_IPV4 | RECEIVE_MODE_RSS_TCP_IPV4 |
+	    RECEIVE_MODE_RSS_IPV6 | RECEIVE_MODE_RSS_TCP_IPV6);
+}
+
+/*
+ * Load the RSS hash key and spread the indirection table evenly over
+ * the return rings.  Each register holds eight four-bit entries, the
+ * first in the top bits.
+ */
+static void
+bge_chip_rss_init(bge_t *bgep)
+{
+	uint32_t regval;
+	uint_t i;
+	uint_t j;
+
+	for (i = 0; i < RSS_HASH_KEY_WORDS; i++)
+		bge_reg_put32(bgep, RSS_HASH_KEY_REG(i), bgep->rss_key[i]);
+
+	for (i = 0; i < RSS_INDIR_TABLE_SIZE / 8; i++) {
+		regval = 0;
+		for (j = 0; j < 8; j++) {
+			regval <<= 4;
+			regval |= (i * 8 + j) % bgep->chipid.rx_rings;
+		}
+		bge_reg_put32(bgep, RSS_INDIR_TABLE_REG(i), regval);
+	}
 }
 
 int
@@ -4509,6 +4621,8 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	 * Step 23: clear the status block (in host memory)
 	 */
 	DMA_ZERO(bgep->status_block);
+	for (i = 1; i < bgep->intr_cnt && bgep->rss_enabled; i++)
+		DMA_ZERO(bgep->vec[i].status);
 
 	/*
 	 * Step 24: set DMA read/write control register
@@ -4739,8 +4853,27 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	 */
 	if (DEVICE_5704_SERIES_CHIPSETS(bgep))
 		maxring = BGE_RECV_RINGS_MAX;
+	else if (bgep->rss_enabled)
+		maxring = bgep->chipid.rx_rings;
 	else
 		maxring = BGE_RECV_RINGS_MAX_5705;
+
+	/*
+	 * Mark every return ring control block that this chip has disabled
+	 * first, as the programming guide asks, then set up the ones in
+	 * use.  The 5717 family has 16 of them, the 57765 family 4 and the
+	 * others only those in use.  The unused ones keep whatever the
+	 * bootcode or an earlier driver left in them across a reset.
+	 */
+	if (DEVICE_5717_SERIES_CHIPSETS(bgep) ||
+	    DEVICE_5725_SERIES_CHIPSETS(bgep))
+		nrcbs = BGE_RECV_RINGS_MAX;
+	else if (DEVICE_57765_SERIES_CHIPSETS(bgep))
+		nrcbs = BGE_RSS_RINGS_MAX;
+	else
+		nrcbs = maxring;
+	for (ring = maxring; ring < nrcbs; ++ring)
+		bge_nic_putrcb(bgep, NIC_MEM_RECV_RING(ring), &unused_rcb);
 	for (ring = 0; ring < maxring; ++ring)
 		bge_nic_putrcb(bgep, NIC_MEM_RECV_RING(ring),
 		    &bgep->recv[ring].hw_rcb);
@@ -4807,8 +4940,10 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	}
 	bge_reg_set32(bgep, RCV_LP_STATS_CONTROL_REG, RCV_LP_STATS_ENABLE);
 
-	if (bgep->chipid.rx_rings > 1)
+	if (bgep->chipid.rx_rings > 1 && !bgep->rss_enabled)
 		bge_init_recv_rule(bgep);
+	if (bgep->rss_enabled)
+		bge_chip_rss_init(bgep);
 
 	/*
 	 * Steps 55-56: enable Send Data Initiator Statistics
@@ -4850,6 +4985,9 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	 */
 	bge_reg_put64(bgep, STATUS_BLOCK_HOST_ADDR_REG,
 	    bgep->status_block.cookie.dmac_laddress);
+	for (i = 1; i < bgep->intr_cnt && bgep->rss_enabled; i++)
+		bge_reg_put64(bgep, STATUS_BLOCK_HOST_ADDR_VEC_REG(i),
+		    bgep->vec[i].status.cookie.dmac_laddress);
 
 	/*
 	 * Steps 66-67: initialise status block & statistics
@@ -4949,6 +5087,12 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 	bge_mbx_put(bgep, INTERRUPT_MBOX_0_REG, 0);
 	bgep->intr_mbox = 0;
 	bgep->intr_chk_stuck = 0;
+	for (i = 1; i < bgep->intr_cnt && bgep->rss_enabled; i++) {
+		bge_mbx_put(bgep, bgep->vec[i].intr_mbx_reg, 0);
+		bgep->vec[i].intr_mbox = 0;
+		bgep->vec[i].chk_intrs = bgep->vec[i].intrs;
+		bgep->vec[i].chk_stuck = 0;
+	}
 
 	/*
 	 * Steps 76-87: Gentlemen, start your engines ...
@@ -5062,6 +5206,7 @@ bge_chip_start(bge_t *bgep, boolean_t reset_phys)
 		regval |= RECEIVE_MODE_IPV4_FRAG_FIX;
 	if (!bgep->asf_enabled)
 		regval |= RECEIVE_MODE_KEEP_VLAN_TAG;
+	regval |= bge_chip_rss_mode(bgep);
 	if (!bge_chip_enable_engine(bgep, RECEIVE_MAC_MODE_REG, regval))
 		retval = DDI_FAILURE;
 
@@ -5437,7 +5582,8 @@ bge_intr(caddr_t arg1, caddr_t arg2)
 		 */
 		bgep->bge_intr_running = B_TRUE;
 		mutex_exit(bgep->genlock);
-		bge_receive(bgep, bsp);
+		if (!bgep->rss_enabled)
+			bge_receive(bgep, bsp);
 		(void) bge_recycle(bgep, bsp);
 		mutex_enter(bgep->genlock);
 		bgep->bge_intr_running = B_FALSE;
@@ -5531,6 +5677,88 @@ chip_stop:
 	(void) bge_check_acc_handle(bgep, bgep->io_handle);
 	mutex_exit(bgep->genlock);
 	return (result);
+}
+
+/*
+ * Force a status block update, and so an interrupt, on an MSI-X vector.
+ */
+void
+bge_vec_coalesce_now(bge_t *bgep, bge_vec_t *bvp)
+{
+	bge_reg_set32(bgep, HOST_COALESCE_MODE_REG,
+	    COALESCE_VEC_NOW(bvp->index));
+}
+
+/*
+ * Interrupt handler for MSI-X vectors 1-4, each of which services one
+ * RSS return ring.  Link and error events stay on vector 0 (bge_intr()).
+ * The ring's <rx_lock> serialises this handler with polling and with
+ * bge_reset(), which takes every ring lock.
+ */
+uint_t
+bge_intr_vec(caddr_t arg1, caddr_t arg2)
+{
+	bge_vec_t *bvp = (void *)arg1;
+	bge_t *bgep = bvp->bgep;
+	recv_ring_t *rrp = bvp->rrp;
+	bge_status_t *bsp;
+	uint64_t flags;
+	boolean_t more = B_FALSE;
+	mblk_t *mp = NULL;
+
+	_NOTE(ARGUNUSED(arg2))
+
+	mutex_enter(rrp->rx_lock);
+	if (bgep->bge_chip_state != BGE_CHIP_RUNNING) {
+		mutex_exit(rrp->rx_lock);
+		return (DDI_INTR_CLAIMED);
+	}
+	bvp->intrs++;
+
+	DMA_SYNC(bvp->status, DDI_DMA_SYNC_FORKERNEL);
+	if (bge_check_dma_handle(bgep, bvp->status.dma_hdl) != DDI_FM_OK) {
+		mutex_exit(rrp->rx_lock);
+		mutex_enter(bgep->genlock);
+		bgep->bge_dma_error = B_TRUE;
+		if (bgep->bge_chip_state == BGE_CHIP_RUNNING)
+			bgep->bge_chip_state = BGE_CHIP_ERROR;
+		mutex_exit(bgep->genlock);
+		bge_wake_factotum(bgep);
+		return (DDI_INTR_CLAIMED);
+	}
+
+	/*
+	 * Mask the vector while the ring is serviced, then unmask it with
+	 * the status tag we have seen.  If the chip has updated the status
+	 * block since, it interrupts again.
+	 */
+	bsp = DMA_VPTR(bvp->status);
+	flags = bge_atomic_clr64(&bsp->flags_n_tag, STATUS_FLAG_UPDATED);
+	bge_mbx_put(bgep, bvp->intr_mbx_reg, INTERRUPT_MBOX_DISABLE(flags));
+
+	if (!rrp->poll_flag && *rrp->prod_index_p != rrp->rx_next) {
+		mp = bge_receive_ring(bgep, rrp);
+		more = (*rrp->prod_index_p != rrp->rx_next);
+	}
+
+	bvp->intr_mbox = INTERRUPT_MBOX_ENABLE(flags);
+	bge_mbx_put(bgep, bvp->intr_mbx_reg, bvp->intr_mbox);
+	if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
+		bgep->bge_chip_state = BGE_CHIP_ERROR;
+	mutex_exit(rrp->rx_lock);
+
+	/*
+	 * bge_receive_ring() takes a limited number of packets at a time.
+	 * If some are left, the status block may not change again for a
+	 * while, so ask for another interrupt rather than wait.
+	 */
+	if (more)
+		bge_vec_coalesce_now(bgep, bvp);
+
+	if (mp != NULL)
+		mac_rx_ring(bgep->mh, rrp->ring_handle, mp, rrp->ring_gen_num);
+
+	return (DDI_INTR_CLAIMED);
 }
 
 /*
@@ -5696,7 +5924,12 @@ bge_chip_factotum(caddr_t arg)
 			}
 			if (!(bgep->progress & PROGRESS_INTR)) {
 				bge_init_rings(bgep);
-				bge_intr_enable(bgep);
+				if (bge_intr_enable(bgep) != DDI_SUCCESS) {
+					/* try again later */
+					bge_fini_rings(bgep);
+					mutex_exit(bgep->genlock);
+					return (result);
+				}
 				bgep->progress |= PROGRESS_INTR;
 			}
 			if (!(bgep->progress & PROGRESS_KSTATS)) {
@@ -5801,7 +6034,7 @@ bge_chip_intr_check_needed(bge_t *bgep)
  * status tag is newer than the one we wrote, and interrupts.
  */
 static void
-bge_chip_intr_check(bge_t *bgep)
+bge_chip_intr_check_vec0(bge_t *bgep)
 {
 	recv_ring_t *rrp;
 	send_ring_t *srp;
@@ -5815,6 +6048,8 @@ bge_chip_intr_check(bge_t *bgep)
 		DMA_SYNC(bgep->status_block, DDI_DMA_SYNC_FORKERNEL);
 		for (ring = 0; ring < bgep->chipid.rx_rings; ring++) {
 			rrp = &bgep->recv[ring];
+			if (rrp->vec != NULL)
+				continue;	/* not on vector 0 */
 			if (!rrp->poll_flag &&
 			    *rrp->prod_index_p != rrp->rx_next)
 				pending = B_TRUE;
@@ -5839,6 +6074,54 @@ bge_chip_intr_check(bge_t *bgep)
 }
 
 /*
+ * The same check for the MSI-X vectors 1-4, each of which has its own status
+ * block, status tag and interrupt mailbox.  A vector is stuck when its ring
+ * has had packets waiting at two checks in a row and the vector has taken no
+ * interrupt in between.  The cyclic forces a status update on each vector
+ * every time round, so a vector that is working takes an interrupt between
+ * checks even when it is idle.
+ *
+ * The ring lock is only tried: if the vector handler holds it, the vector is
+ * working.  The lock order, genlock then a ring lock, is the one that
+ * bge_reset() uses.
+ */
+static void
+bge_chip_intr_check_vecs(bge_t *bgep)
+{
+	bge_vec_t *bvp;
+	recv_ring_t *rrp;
+	boolean_t pending;
+	uint_t vec;
+
+	ASSERT(mutex_owned(bgep->genlock));
+
+	for (vec = 1; vec < bgep->intr_cnt; vec++) {
+		bvp = &bgep->vec[vec];
+		rrp = bvp->rrp;
+		if (rrp == NULL || !mutex_tryenter(rrp->rx_lock))
+			continue;
+
+		pending = B_FALSE;
+		if (bgep->bge_chip_state == BGE_CHIP_RUNNING) {
+			DMA_SYNC(bvp->status, DDI_DMA_SYNC_FORKERNEL);
+			pending = !rrp->poll_flag &&
+			    *rrp->prod_index_p != rrp->rx_next;
+		}
+
+		if (!pending || bvp->intrs != bvp->chk_intrs) {
+			bvp->chk_intrs = bvp->intrs;
+			bvp->chk_stuck = 0;
+		} else if (++bvp->chk_stuck >= 2) {
+			bvp->chk_stuck = 0;
+			bvp->missed++;
+			bgep->missed_intrs++;
+			bge_mbx_put(bgep, bvp->intr_mbx_reg, bvp->intr_mbox);
+		}
+		mutex_exit(rrp->rx_lock);
+	}
+}
+
+/*
  * High-level cyclic handler
  *
  * This routine schedules a (low-level) softint callback to the
@@ -5850,6 +6133,7 @@ bge_chip_cyclic(void *arg)
 {
 	bge_t *bgep;
 	uint32_t regval;
+	uint_t i;
 
 	bgep = arg;
 
@@ -5872,8 +6156,16 @@ bge_chip_cyclic(void *arg)
 
 	case BGE_CHIP_RUNNING:
 
-		/* XXX I really don't like this forced interrupt... */
-		bge_reg_set32(bgep, HOST_COALESCE_MODE_REG, COALESCE_NOW);
+		/*
+		 * XXX I really don't like this forced interrupt...
+		 *
+		 * Force a status update on every vector in use, not only
+		 * on vector 0: the receive rings are on the others.
+		 */
+		regval = COALESCE_NOW;
+		for (i = 1; i < bgep->intr_cnt && bgep->rss_enabled; i++)
+			regval |= COALESCE_VEC_NOW(i);
+		bge_reg_set32(bgep, HOST_COALESCE_MODE_REG, regval);
 		if (bge_check_acc_handle(bgep, bgep->io_handle) != DDI_FM_OK)
 			ddi_fm_service_impact(bgep->devinfo,
 			    DDI_SERVICE_UNAFFECTED);
@@ -5893,9 +6185,12 @@ bge_chip_cyclic(void *arg)
 		bge_eee_enable(bgep);
 	}
 
-	if (bgep->bge_chip_state == BGE_CHIP_RUNNING &&
-	    bge_chip_intr_check_needed(bgep))
-		bge_chip_intr_check(bgep);
+	if (bgep->bge_chip_state == BGE_CHIP_RUNNING) {
+		if (bge_chip_intr_check_needed(bgep))
+			bge_chip_intr_check_vec0(bgep);
+		if (bgep->rss_enabled)
+			bge_chip_intr_check_vecs(bgep);
+	}
 
 	if (bgep->rdma_length_bug) {
 		/*
